@@ -3,10 +3,11 @@ package dk.cintix.application.server.modules.http.server.endpoint;
 import dk.cintix.application.server.modules.http.server.services.domain.models.WebSocketSession;
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.nio.channels.CancelledKeyException;
 import java.nio.channels.SelectionKey;
 import java.nio.channels.SocketChannel;
-import java.util.ArrayList;
-import java.util.List;
+import java.util.ArrayDeque;
+import java.util.Deque;
 
 /**
  * WebSocket session implementation wrapping a SocketChannel.
@@ -18,7 +19,8 @@ public class WebSocketSessionImpl implements WebSocketSession.SocketChannelWrite
     private final SocketChannel channel;
     private final SelectionKey key;
     private final WebSocketSession session;
-    private final List<byte[]> outgoingFrames = new ArrayList<>();
+    private final Deque<byte[]> outgoingFrames = new ArrayDeque<>();
+    private ByteBuffer currentFrame;
     private volatile boolean closeFrameSent;
 
     public WebSocketSessionImpl(SocketChannel channel, SelectionKey key, WebSocketSession session) {
@@ -69,30 +71,40 @@ public class WebSocketSessionImpl implements WebSocketSession.SocketChannelWrite
 
     private void enqueue(byte[] frame) {
         synchronized (outgoingFrames) {
-            outgoingFrames.add(frame);
+            outgoingFrames.addLast(frame);
+            try {
+                key.interestOps(SelectionKey.OP_READ | SelectionKey.OP_WRITE);
+            } catch (CancelledKeyException e) {
+                // Session is already closed; the frame has nowhere to go
+            }
         }
-        key.interestOps(SelectionKey.OP_READ | SelectionKey.OP_WRITE);
         key.selector().wakeup();
     }
 
-    public List<byte[]> drainOutgoingFrames() {
-        synchronized (outgoingFrames) {
-            List<byte[]> frames = new ArrayList<>(outgoingFrames);
-            outgoingFrames.clear();
-            return frames;
-        }
-    }
-
     public int writePending() throws IOException {
-        List<byte[]> frames = drainOutgoingFrames();
         int written = 0;
-        for (byte[] frame : frames) {
-            ByteBuffer buffer = ByteBuffer.wrap(frame);
-            while (buffer.hasRemaining()) {
-                written += channel.write(buffer);
+        while (true) {
+            if (currentFrame == null) {
+                synchronized (outgoingFrames) {
+                    byte[] frame = outgoingFrames.pollFirst();
+                    if (frame == null) {
+                        key.interestOps(SelectionKey.OP_READ);
+                        return written;
+                    }
+                    currentFrame = ByteBuffer.wrap(frame);
+                }
+            }
+            int count = channel.write(currentFrame);
+            if (count == 0) {
+                // Non-blocking channel's send buffer is full: leave OP_WRITE
+                // registered and resume from the same position on the next tick.
+                key.interestOps(SelectionKey.OP_READ | SelectionKey.OP_WRITE);
+                return written;
+            }
+            written += count;
+            if (!currentFrame.hasRemaining()) {
+                currentFrame = null;
             }
         }
-        key.interestOps(SelectionKey.OP_READ);
-        return written;
     }
 }

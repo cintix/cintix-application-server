@@ -39,6 +39,7 @@ import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.nio.channels.CancelledKeyException;
 import java.nio.channels.SelectionKey;
 import java.nio.channels.Selector;
 import java.nio.channels.ServerSocketChannel;
@@ -407,28 +408,44 @@ public abstract class RestHttpServer implements HttpModule {
     @Override
     public void connectedEvent(RestClient client) {
         if (connectionEvents != null) {
-            connectionEvents.connected(client);
+            try {
+                connectionEvents.connected(client);
+            } catch (Exception e) {
+                logger.log(Level.WARNING, "Connection listener failed", e);
+            }
         }
     }
 
     @Override
     public void disconnectedEvent(RestClient client) {
         if (connectionEvents != null) {
-            connectionEvents.disconnected(client);
+            try {
+                connectionEvents.disconnected(client);
+            } catch (Exception e) {
+                logger.log(Level.WARNING, "Disconnection listener failed", e);
+            }
         }
     }
 
     @Override
     public void requestEvent(RestClient client, RestHttpRequest request) {
         if (requestEvents != null) {
-            requestEvents.request(client, request);
+            try {
+                requestEvents.request(client, request);
+            } catch (Exception e) {
+                logger.log(Level.WARNING, "Request listener failed", e);
+            }
         }
     }
 
     @Override
     public void notifyEvent(String msg) {
         if (notificationEvents != null) {
-            notificationEvents.notification(msg);
+            try {
+                notificationEvents.notification(msg);
+            } catch (Exception e) {
+                logger.log(Level.WARNING, "Notification listener failed", e);
+            }
         }
     }
 
@@ -486,27 +503,35 @@ public abstract class RestHttpServer implements HttpModule {
                     key = iterator.next();
                     iterator.remove();
 
-                    if (!key.isValid()) {
-                        continue;
-                    }
+                    // Isolate each key: an exception in one connection must not
+                    // abort this tick's other ready keys, and a key that keeps
+                    // failing must not stay registered and spin every tick.
+                    try {
+                        if (!key.isValid()) {
+                            continue;
+                        }
 
-                    if (key.isAcceptable()) {
-                        handleAccept(serverSocketChannel, key);
-                        continue;
-                    }
+                        if (key.isAcceptable()) {
+                            handleAccept(serverSocketChannel, key);
+                            continue;
+                        }
 
-                    if (key.isReadable()) {
-                        handleRead(key);
-                        continue;
-                    }
+                        if (key.isReadable()) {
+                            handleRead(key);
+                            continue;
+                        }
 
-                    if (key.isWritable()) {
-                        handleWrite(key);
-                        continue;
+                        if (key.isWritable()) {
+                            handleWrite(key);
+                            continue;
+                        }
+                    } catch (CancelledKeyException cancelled) {
+                        // Key was cancelled while being handled
+                    } catch (Exception exception) {
+                        logger.log(Level.SEVERE, "Unhandled exception in NIO event loop", exception);
+                        disconnectFailedKey(key);
                     }
                 }
-            } catch (Exception exception) {
-                logger.log(Level.SEVERE, "Unhandled exception in NIO event loop", exception);
             } finally {
                 selectedKeys.clear();
             }
@@ -635,6 +660,26 @@ public abstract class RestHttpServer implements HttpModule {
         }
     }
 
+    /**
+     * Closes the connection behind a key whose handler threw, so the key is
+     * not left registered and re-triggered on every selector tick.
+     */
+    private void disconnectFailedKey(SelectionKey key) {
+        try {
+            if (key.channel() instanceof SocketChannel) {
+                handleDisconnect(key);
+            }
+        } catch (Exception e) {
+            logger.log(Level.FINE, "Could not disconnect failed connection cleanly", e);
+            try {
+                key.cancel();
+                key.channel().close();
+            } catch (Exception ignored) {
+                // Best effort
+            }
+        }
+    }
+
     private void noop() {
         try {
             TimeUnit.NANOSECONDS.sleep(50);
@@ -671,6 +716,7 @@ public abstract class RestHttpServer implements HttpModule {
 
         clientSessions.put(restClient.getSessionId(), restClient);
         InternalClientSession clientSession = new InternalClientSession(restClient.getSessionId());
+        clientSession.add("last-read-time", System.currentTimeMillis());
 
         client.configureBlocking(false);
 
@@ -684,7 +730,12 @@ public abstract class RestHttpServer implements HttpModule {
         // WebSocket mode: write queued frames, keep connection open
         if (clientSession.get("ws-mode") != null) {
             SocketChannel client = (SocketChannel) key.channel();
-            webSocketService.handleWrite(clientSession, client);
+            try {
+                webSocketService.handleWrite(clientSession, client);
+            } catch (IOException e) {
+                logger.log(Level.FINER, "Client reset connection during WebSocket write: {0}", e.getMessage());
+                handleDisconnect(key);
+            }
             return;
         }
 
@@ -710,7 +761,14 @@ public abstract class RestHttpServer implements HttpModule {
         }
 
         if (buffer.hasRemaining()) {
-            int written = client.write(buffer);
+            int written;
+            try {
+                written = client.write(buffer);
+            } catch (IOException e) {
+                logger.log(Level.FINER, "Client reset connection during write: {0}", e.getMessage());
+                handleDisconnect(key);
+                return;
+            }
             if (written == 0) {
                 // Socket buffer full, wait for next OP_WRITE
                 return;
@@ -728,6 +786,7 @@ public abstract class RestHttpServer implements HttpModule {
         boolean keepAlive = !shuttingDown && shouldKeepAlive(clientSession, response);
         if (keepAlive && client.isOpen()) {
             InternalClientSession newSession = new InternalClientSession(clientSession.getSessionId());
+            newSession.add("last-read-time", System.currentTimeMillis());
             client.register(selector, SelectionKey.OP_READ, newSession);
         } else {
             handleDisconnect(key);
@@ -922,7 +981,12 @@ public abstract class RestHttpServer implements HttpModule {
 
             // Check for WebSocket upgrade before normal routing
             if (webSocketService.isWebSocketUpgrade(request)) {
-                webSocketService.handleUpgrade(request, client, key, clientSession);
+                try {
+                    webSocketService.handleUpgrade(request, client, key, clientSession);
+                } catch (IOException e) {
+                    logger.log(Level.FINER, "Client reset connection during WebSocket upgrade: {0}", e.getMessage());
+                    handleDisconnect(key);
+                }
                 return;
             }
 

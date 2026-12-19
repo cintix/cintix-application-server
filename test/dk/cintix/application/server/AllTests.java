@@ -19,11 +19,13 @@ import dk.cintix.application.server.rest.http.ResponseHeaderTest;
 import dk.cintix.application.server.rest.http.RestHttpServerDocumentJailTest;
 import dk.cintix.application.server.rest.http.RestHttpServerPathTest;
 import dk.cintix.application.server.rest.http.RestHttpServerSplitRequestBodyTest;
+import dk.cintix.application.server.rest.http.RestHttpServerWriteFailureTest;
 import dk.cintix.application.server.rest.http.RestHttpServerHealthCheckTest;
 import dk.cintix.application.server.rest.http.RestHttpServerHttp11ComplianceTest;
 import dk.cintix.application.server.rest.http.RestHttpServerRootPathTest;
 import dk.cintix.application.server.rest.http.RestHttpServerWorkerPoolTest;
 import dk.cintix.application.server.rest.http.WebSocketQueryStringTest;
+import dk.cintix.application.server.rest.http.WebSocketSessionImplTest;
 import dk.cintix.application.server.rest.http.utils.HttpUtilTest;
 import dk.cintix.application.server.web.MimeTypesTest;
 
@@ -35,9 +37,11 @@ public class AllTests {
         new RequestAccumulatorTest().runAll();
         new ResponseHeaderTest().runAll();
         new RestHttpServerSplitRequestBodyTest().runAll();
+        new RestHttpServerWriteFailureTest().runAll();
         new RestHttpRequestHeaderTest().runAll();
         new RestActionServiceMixedParamsTest().runAll();
         new WebSocketQueryStringTest().runAll();
+        new WebSocketSessionImplTest().runAll();
         new ServerPagePropertyMergeTest().runAll();
         new RestHttpServerWorkerPoolTest().runAll();
         new RestHttpServerHttp11ComplianceTest().runAll();
