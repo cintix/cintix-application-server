@@ -5,10 +5,13 @@ import dk.cintix.application.server.infrastructure.annotations.Action;
 import dk.cintix.application.server.infrastructure.annotations.GET;
 import dk.cintix.application.server.infrastructure.annotations.McpParam;
 import dk.cintix.application.server.infrastructure.annotations.McpTool;
+import dk.cintix.application.server.modules.http.server.endpoint.RequestContext;
+import dk.cintix.application.server.modules.http.server.endpoint.RestHttpRequest;
 import dk.cintix.application.server.modules.http.server.endpoint.RestHttpServer;
 import dk.cintix.application.server.modules.http.server.services.domain.models.Response;
 import dk.cintix.application.server.modules.mcp.McpDispatcher;
 import dk.cintix.application.server.modules.mcp.McpRegistry;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -32,6 +35,8 @@ public class McpDispatcherTest {
         unknownToolErrorCarriesMessage();
         toolFailureCarriesCauseMessage();
         notificationReturnsNull();
+        requestParameterIsExcludedFromToolSchema();
+        requestParameterBindsCurrentThreadRequest();
     }
 
     // --- Happy paths ---
@@ -333,6 +338,51 @@ public class McpDispatcherTest {
         TestSupport.assertNull(response, "A notification must not produce a response");
     }
 
+    public void requestParameterIsExcludedFromToolSchema() {
+        // Arrange
+        McpRegistry registry = new McpRegistry();
+        registry.register(new RequestAwareToolHandler());
+
+        // Act
+        List<Map<String, Object>> tools = registry.getToolList();
+
+        // Assert
+        Map<String, Object> tool = tools.get(0);
+        @SuppressWarnings("unchecked")
+        Map<String, Object> inputSchema = (Map<String, Object>) tool.get("inputSchema");
+        @SuppressWarnings("unchecked")
+        Map<String, Object> properties = (Map<String, Object>) inputSchema.get("properties");
+        TestSupport.assertTrue(properties.containsKey("prefix"), "regular param should be in schema");
+        TestSupport.assertFalse(properties.containsKey("request"),
+                "RestHttpRequest must not be advertised as a tool argument: " + properties);
+    }
+
+    public void requestParameterBindsCurrentThreadRequest() {
+        // Arrange — emulate the HTTP layer binding the request on this thread
+        McpRegistry registry = new McpRegistry();
+        registry.register(new RequestAwareToolHandler());
+        McpDispatcher dispatcher = new McpDispatcher(registry);
+        LinkedHashMap<String, String> headers = new LinkedHashMap<>();
+        headers.put("X-Client", "alice");
+        RestHttpRequest request = new RestHttpRequest(headers,
+                new LinkedHashMap<String, String>(), new LinkedHashMap<String, String>(),
+                null, "POST", "/api/mcp", "");
+
+        // Act
+        RestHttpRequest previous = RequestContext.bind(request);
+        Map<String, Object> response;
+        try {
+            response = dispatcher.handle(
+                "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"whoami\",\"arguments\":{\"prefix\":\"hi-\"}}}");
+        } finally {
+            RequestContext.restore(previous);
+        }
+
+        // Assert
+        TestSupport.assertTrue(firstContentText(response).contains("hi-alice"),
+                "tool should receive the request bound to the current thread: " + response);
+    }
+
     @SuppressWarnings("unchecked")
     private static String firstContentText(Map<String, Object> response) {
         Map<String, Object> result = (Map<String, Object>) response.get("result");
@@ -366,6 +416,14 @@ public class McpDispatcherTest {
         @McpTool(name = "get_status", description = "Get system status")
         public Response status() {
             return new Response().OK().data("ok");
+        }
+    }
+
+    public static class RequestAwareToolHandler {
+
+        @McpTool(name = "whoami", description = "Echo request header")
+        public String whoami(RestHttpRequest request, @McpParam(name = "prefix") String prefix) {
+            return prefix + request.getHeader("X-Client");
         }
     }
 

@@ -10,6 +10,7 @@ import dk.cintix.application.server.infrastructure.annotations.DELETE;
 import dk.cintix.application.server.infrastructure.annotations.GET;
 import dk.cintix.application.server.infrastructure.annotations.POST;
 import dk.cintix.application.server.infrastructure.annotations.PUT;
+import dk.cintix.application.server.modules.http.server.endpoint.RestHttpRequest;
 import dk.cintix.application.server.modules.http.server.endpoint.RestHttpServer;
 import dk.cintix.application.server.modules.http.server.services.domain.models.Response;
 import dk.cintix.application.server.modules.openapi.OpenApiService;
@@ -39,6 +40,7 @@ public class OpenApiServiceTest {
         tagForUsesApiTagWithoutApiPrefix();
         requestBodyWithMultipleParams();
         customContentType();
+        requestParameterIsNotDocumentedAsBodyOrPath();
     }
 
     // --- Happy paths ---
@@ -516,6 +518,48 @@ public class OpenApiServiceTest {
         @GET
         @Action(path = "/api/regex-test/{id}")
         public Response get(String id) { return new Response().OK(); }
+    }
+
+    public void requestParameterIsNotDocumentedAsBodyOrPath() {
+        // Arrange
+        server = new RestHttpServer() {};
+        server.addEndpoint("/api", new RequestParamEndpoint());
+        OpenApiService service = new OpenApiService("API", "1.0", server.getRegisteredEndpoints());
+
+        // Act
+        Map<String, Object> spec = service.generate();
+
+        // Assert
+        @SuppressWarnings("unchecked")
+        Map<String, Object> paths = (Map<String, Object>) spec.get("paths");
+        @SuppressWarnings("unchecked")
+        Map<String, Object> path = (Map<String, Object>) paths.get("/api/requestparam/{id}");
+        @SuppressWarnings("unchecked")
+        Map<String, Object> postOp = (Map<String, Object>) path.get("post");
+        @SuppressWarnings("unchecked")
+        List<Map<String, Object>> params = (List<Map<String, Object>>) postOp.get("parameters");
+        TestSupport.assertEquals(1, params.size(), "only the path placeholder should be documented");
+        @SuppressWarnings("unchecked")
+        Map<String, Object> body = (Map<String, Object>) postOp.get("requestBody");
+        @SuppressWarnings("unchecked")
+        Map<String, Object> content = (Map<String, Object>) body.get("content");
+        @SuppressWarnings("unchecked")
+        Map<String, Object> json = (Map<String, Object>) content.get("application/json");
+        @SuppressWarnings("unchecked")
+        Map<String, Object> schema = (Map<String, Object>) json.get("schema");
+        @SuppressWarnings("unchecked")
+        Map<String, Object> properties = (Map<String, Object>) schema.get("properties");
+        TestSupport.assertTrue(properties.containsKey("body"), "body param should be documented: " + properties);
+        TestSupport.assertFalse(properties.containsKey("request"),
+                "RestHttpRequest must not be documented as a body property: " + properties);
+    }
+
+    public static class RequestParamEndpoint {
+        @POST
+        @Action(path = "/api/requestparam/{id}")
+        public Response update(String id, RestHttpRequest request, String body) {
+            return new Response().OK();
+        }
     }
 
     public static class ParamEndpoint {

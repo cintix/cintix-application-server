@@ -1,6 +1,7 @@
 package dk.cintix.application.server.modules.mcp;
 
 import dk.cintix.application.server.infrastructure.annotations.McpParam;
+import dk.cintix.application.server.modules.http.server.endpoint.RestHttpRequest;
 import dk.cintix.application.server.infrastructure.annotations.McpTool;
 import dk.cintix.application.server.modules.http.server.services.domain.models.RestEndpoint;
 import java.lang.reflect.Method;
@@ -56,6 +57,9 @@ public class McpRegistry {
 
             List<ParamSchema> params = new ArrayList<>();
             for (Parameter param : method.getParameters()) {
+                if (RestHttpRequest.class.equals(param.getType())) {
+                    continue;
+                }
                 McpParam mcpParam = param.getAnnotation(McpParam.class);
                 String paramName = (mcpParam != null && !mcpParam.name().isEmpty())
                         ? mcpParam.name() : param.getName();

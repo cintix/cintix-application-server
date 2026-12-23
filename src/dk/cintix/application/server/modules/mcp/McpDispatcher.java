@@ -4,6 +4,8 @@ import com.google.gson.Gson;
 import com.google.gson.reflect.TypeToken;
 import dk.cintix.application.server.infrastructure.ReflectionUtil;
 import dk.cintix.application.server.infrastructure.annotations.McpParam;
+import dk.cintix.application.server.modules.http.server.endpoint.RequestContext;
+import dk.cintix.application.server.modules.http.server.endpoint.RestHttpRequest;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Parameter;
 import java.util.ArrayList;
@@ -153,6 +155,15 @@ public class McpDispatcher {
         Object[] arguments = new Object[methodParams.length];
         for (int i = 0; i < methodParams.length; i++) {
             Parameter param = methodParams[i];
+            if (RestHttpRequest.class.equals(param.getType())) {
+                RestHttpRequest current = RequestContext.currentRequest();
+                if (current == null) {
+                    throw new IllegalStateException(
+                            "RestHttpRequest parameter is only available during an HTTP request");
+                }
+                arguments[i] = current;
+                continue;
+            }
             // The schema advertises @McpParam(name = ...), so binding must use
             // the same name rather than the Java parameter name.
             String paramName = parameterName(param);

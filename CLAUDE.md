@@ -50,7 +50,9 @@ Endpoints take priority over static files; unmatched paths fall through to stati
 
 - Single param, no path args, POST/PUT → raw body deserialized into the param.
 - Path args present → first N params take URL args, remaining take `request.getRawPost()` (e.g. `createItem(String spaceId, String body)`).
-- `@Inject` supports **only** `RestHttpRequest`; the field lives on the shared endpoint instance and is overwritten per request — never store per-request state there. Use `request.addCustom()/getCustom()`.
+- A `RestHttpRequest` method parameter is injected directly and skipped when mapping path args/raw post (e.g. `update(String id, RestHttpRequest request, String body)`); a POST/PUT with only `RestHttpRequest` is not body-deserialized.
+- Endpoints that read the request (method parameter or `@Inject` field) bypass `@Cache`/`@Static`; request-dependent responses must never be shared across clients.
+- `@Inject` supports **only** `RestHttpRequest`; the field holds a thread-scoped `RequestContext` proxy bound around `invoke()` on the worker thread. Only use it synchronously inside the handler — off-thread/after-return access throws `IllegalStateException`. Never store per-request state in fields; use `request.addCustom()/getCustom()`.
 - Static-file jail in `isRequestADocument()` must compare canonical paths with a separator boundary (`RestHttpServerDocumentJailTest` covers `..`, sibling prefix, symlinks).
 
 ### Static files & WebSocket

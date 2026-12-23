@@ -17,6 +17,8 @@ public class RestActionServiceMixedParamsTest {
         mixedPathAndBodyParameters_bothResolved();
         mixedPathAndBodyParameters_getMethodAlsoWorks();
         purePathParameters_onlyArgumentsUsed();
+        requestParameter_isInjectedWithoutConsumingArgumentOrBodySlot();
+        requestParameter_asOnlyPostParameter_isNotDeserializedFromBody();
     }
 
     public void mixedPathAndBodyParameters_bothResolved() throws Exception {
@@ -93,6 +95,56 @@ public class RestActionServiceMixedParamsTest {
                 "Both path variables should be resolved from URL arguments");
     }
 
+    public void requestParameter_isInjectedWithoutConsumingArgumentOrBodySlot() throws Exception {
+        // Arrange - path arg + RestHttpRequest + body param
+        RequestParamEndpoint endpointObject = new RequestParamEndpoint();
+        Method method = RequestParamEndpoint.class.getDeclaredMethod(
+                "createItem", String.class, RestHttpRequest.class, String.class);
+        RestEndpoint endpoint = new RestEndpoint("/space/{spaceId}/item", method, endpointObject);
+
+        LinkedHashMap<String, String> headers = new LinkedHashMap<>();
+        headers.put("X-Client", "alice");
+        RestHttpRequest request = new RestHttpRequest(
+                headers,
+                new LinkedHashMap<String, String>(),
+                new LinkedHashMap<String, String>(),
+                null, "GET",
+                "/space/123/item",
+                "payload");
+
+        // Act
+        Response response = new RestActionService(endpoint, Arrays.asList("123")).process(request);
+
+        // Assert - request injected without shifting path arg or body mapping
+        TestSupport.assertEquals("123|alice|payload", bodyFromResponse(response),
+                "RestHttpRequest parameter must not consume a path-arg or body slot");
+    }
+
+    public void requestParameter_asOnlyPostParameter_isNotDeserializedFromBody() throws Exception {
+        // Arrange - single POST parameter of type RestHttpRequest must receive the
+        // request object itself, not a body deserialized into it.
+        RequestParamEndpoint endpointObject = new RequestParamEndpoint();
+        Method method = RequestParamEndpoint.class.getDeclaredMethod("requestOnly", RestHttpRequest.class);
+        RestEndpoint endpoint = new RestEndpoint("/requestonly", method, endpointObject);
+
+        LinkedHashMap<String, String> headers = new LinkedHashMap<>();
+        headers.put("X-Client", "bob");
+        RestHttpRequest request = new RestHttpRequest(
+                headers,
+                new LinkedHashMap<String, String>(),
+                new LinkedHashMap<String, String>(),
+                null, "POST",
+                "/requestonly",
+                "{\"looks\":\"like a body\"}");
+
+        // Act
+        Response response = new RestActionService(endpoint, Collections.<String>emptyList()).process(request);
+
+        // Assert
+        TestSupport.assertEquals("bob", bodyFromResponse(response),
+                "Single RestHttpRequest POST parameter should be injected, not body-deserialized");
+    }
+
     private String bodyFromResponse(Response response) {
         String raw = new String(response.build());
         int split = raw.indexOf("\r\n\r\n");
@@ -111,6 +163,20 @@ public class RestActionServiceMixedParamsTest {
         @Action(path = "/space/{spaceId}/item/{itemId}", consume = "*/*")
         public Response listItems(String spaceId, String itemId) {
             return new Response().OK().ContentType("text/plain").data(spaceId + "/" + itemId);
+        }
+    }
+
+    public static class RequestParamEndpoint {
+        @Action(path = "/space/{spaceId}/item", consume = "*/*")
+        public Response createItem(String spaceId, RestHttpRequest request, String body) {
+            return new Response().OK().ContentType("text/plain")
+                    .data(spaceId + "|" + request.getHeader("X-Client") + "|" + body);
+        }
+
+        @Action(path = "/requestonly", consume = "*/*")
+        public Response requestOnly(RestHttpRequest request) {
+            return new Response().OK().ContentType("text/plain")
+                    .data(request.getHeader("X-Client"));
         }
     }
 }

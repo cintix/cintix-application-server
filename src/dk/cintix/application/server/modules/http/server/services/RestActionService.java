@@ -9,6 +9,7 @@ import dk.cintix.application.server.infrastructure.annotations.CacheByStatus;
 import dk.cintix.application.server.infrastructure.annotations.Inject;
 import dk.cintix.application.server.infrastructure.annotations.Static;
 import dk.cintix.application.server.modules.http.server.endpoint.HttpUtil;
+import dk.cintix.application.server.modules.http.server.endpoint.RequestContext;
 import dk.cintix.application.server.modules.http.server.endpoint.RestHttpRequest;
 import dk.cintix.application.server.modules.http.server.services.domain.models.CachedResponse;
 import dk.cintix.application.server.modules.http.server.services.domain.models.Response;
@@ -57,11 +58,16 @@ public class RestActionService {
     public Response process(RestHttpRequest request) {
         try {
 
+            RestHttpRequest requestProxy = RequestContext.proxy();
+            boolean hasInjectedRequest = false;
             for (Field field : endpoint.getObject().getClass().getDeclaredFields()) {
                 if (field.isAnnotationPresent(Inject.class)) {
                     if (field.getType().equals(RestHttpRequest.class)) {
+                        hasInjectedRequest = true;
                         field.setAccessible(true);
-                        field.set(endpoint.getObject(), request);
+                        if (field.get(endpoint.getObject()) != requestProxy) {
+                            field.set(endpoint.getObject(), requestProxy);
+                        }
                     }
                 }
             }
@@ -71,11 +77,12 @@ public class RestActionService {
             Parameter[] parameterTypes = method.getParameters();
             Object[] methodArguments = new Object[parameterTypes.length];
 
+            boolean readsRequest = hasInjectedRequest || hasRequestParameter(parameterTypes);
             String cacheBaseId = baseId(method.toString());
 
             CacheType cacheType = getCacheStategy(method);
-            boolean useCache = (cacheType != CacheType.NONE);
-            dk.cintix.application.server.infrastructure.Cache cache = _CACHE_MAPS.get(cacheBaseId);
+            boolean useCache = (cacheType != CacheType.NONE) && !readsRequest;
+            dk.cintix.application.server.infrastructure.Cache cache = useCache ? _CACHE_MAPS.get(cacheBaseId) : null;
 
             String accept = method.getAnnotation(Action.class).consume();
 
@@ -89,17 +96,25 @@ public class RestActionService {
                     generator = contextGenerators.get("default");
                 }
             }
-            if (parameterTypes.length == 1 && arguments.isEmpty() && (request.getMethod().toUpperCase().equals("POST") || request.getMethod().toUpperCase().equals("PUT"))) {
+            if (parameterTypes.length == 1 && arguments.isEmpty()
+                    && !isRequestParameter(parameterTypes[0])
+                    && (request.getMethod().toUpperCase().equals("POST") || request.getMethod().toUpperCase().equals("PUT"))) {
                 Parameter parameter = parameterTypes[0];
                 methodArguments[0] = valueFromType(parameter, request.getRawPost());
             } else {
+                int argumentIndex = 0;
                 for (int index = 0; index < parameterTypes.length; index++) {
                     Parameter parameter = parameterTypes[index];
-                    String value = (index < arguments.size()) ? arguments.get(index) : request.getRawPost();
+                    if (isRequestParameter(parameter)) {
+                        methodArguments[index] = request;
+                        continue;
+                    }
+                    String value = (argumentIndex < arguments.size()) ? arguments.get(argumentIndex) : request.getRawPost();
+                    argumentIndex++;
                     methodArguments[index] = valueFromType(parameter, value);
                 }
             }
-            String requestId = baseId(Arrays.toString(methodArguments));
+            String requestId = useCache ? baseId(Arrays.toString(methodArguments)) : null;
             if (useCache && cache != null) {
                 if (cache.contains(requestId)) {
                     CachedResponse response = new CachedResponse(cache.get(requestId).toString().getBytes());
@@ -109,7 +124,13 @@ public class RestActionService {
                 }
             }
 
-            Response response = (Response) original.invoke(endpoint.getObject(), methodArguments);
+            Response response;
+            RestHttpRequest previousRequest = RequestContext.bind(request);
+            try {
+                response = (Response) original.invoke(endpoint.getObject(), methodArguments);
+            } finally {
+                RequestContext.restore(previousRequest);
+            }
 
             if (useCache) {
                 if (cache == null) {
@@ -137,6 +158,19 @@ public class RestActionService {
             logger.log(Level.SEVERE, "Endpoint processing failed for " + endpoint.getPath(), exception);
             return new Response().InternalServerError().data(exception.toString());
         }
+    }
+
+    private static boolean isRequestParameter(Parameter parameter) {
+        return RestHttpRequest.class.equals(parameter.getType());
+    }
+
+    private static boolean hasRequestParameter(Parameter[] parameters) {
+        for (Parameter parameter : parameters) {
+            if (isRequestParameter(parameter)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private boolean isStatusDefinedInCache(Status[] status, int value) {

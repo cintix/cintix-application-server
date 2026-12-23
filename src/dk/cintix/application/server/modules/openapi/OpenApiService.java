@@ -5,6 +5,7 @@ import dk.cintix.application.server.infrastructure.annotations.ApiDoc;
 import dk.cintix.application.server.infrastructure.annotations.ApiParam;
 import dk.cintix.application.server.infrastructure.annotations.ApiSchema;
 import dk.cintix.application.server.infrastructure.annotations.ApiTag;
+import dk.cintix.application.server.modules.http.server.endpoint.RestHttpRequest;
 import dk.cintix.application.server.modules.http.server.services.domain.models.RestEndpoint;
 import java.lang.reflect.Method;
 import java.lang.reflect.Parameter;
@@ -172,8 +173,15 @@ public class OpenApiService {
         }
 
         Parameter[] allParams = method.getParameters();
-        for (int i = pathParamCount; i < allParams.length; i++) {
-            bodyParams.add(allParams[i]);
+        int nonRequestIndex = 0;
+        for (Parameter param : allParams) {
+            if (RestHttpRequest.class.equals(param.getType())) {
+                continue;
+            }
+            if (nonRequestIndex >= pathParamCount) {
+                bodyParams.add(param);
+            }
+            nonRequestIndex++;
         }
         return bodyParams;
     }
@@ -371,6 +379,9 @@ public class OpenApiService {
 
     private static ApiParam findApiParam(Method method, String paramName) {
         for (Parameter p : method.getParameters()) {
+            if (RestHttpRequest.class.equals(p.getType())) {
+                continue;
+            }
             ApiParam ap = p.getAnnotation(ApiParam.class);
             if (ap != null) {
                 String name = !ap.name().isEmpty() ? ap.name() : p.getName();
