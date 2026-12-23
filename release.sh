@@ -5,6 +5,8 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 RELEASES_FILE="$SCRIPT_DIR/.releases"
 JAR_FILE="$SCRIPT_DIR/dist/cintix-application-server-all.jar"
 JAR_SLIM="$SCRIPT_DIR/dist/cintix-application-server.jar"
+MAX_TITLE_LEN=60
+RECENT_RELEASES_LIMIT=3
 
 # --- Colours ---
 RED='\033[0;31m'
@@ -27,6 +29,13 @@ die() {
 info()  { echo -e "${GREEN}→${NC} $*"; }
 warn()  { echo -e "${YELLOW}⚠${NC}  $*"; }
 step()  { echo -e "${CYAN}●${NC} $*"; }
+
+trim() {
+    local s="$*"
+    s="${s#"${s%%[![:space:]]*}"}"
+    s="${s%"${s##*[![:space:]]}"}"
+    printf '%s' "$s"
+}
 
 # --- Prerequisites ---
 check_prereqs() {
@@ -88,10 +97,42 @@ prompt_bump_type() {
     esac
 }
 
-# --- Prompt for description ---
+# --- Prompt for short title (shown in the GitHub release title) ---
+prompt_title() {
+    local title
+    while true; do
+        echo ""
+        echo "  Kort titel til GitHub-releasen (maks $MAX_TITLE_LEN tegn):"
+        echo "  Ex: Now with OpenAPI and MCP"
+        read -r -p "  > " title
+        title="$(trim "$title")"
+
+        if [[ -z "$title" ]]; then
+            echo "  Titlen kan ikke være tom."
+            continue
+        fi
+        if (( ${#title} > MAX_TITLE_LEN )); then
+            echo "  Titlen er ${#title} tegn — maks $MAX_TITLE_LEN."
+            continue
+        fi
+        break
+    done
+
+    RELEASE_TITLE="$title"
+}
+
+validate_title() {
+    RELEASE_TITLE="$(trim "$RELEASE_TITLE")"
+    [[ -n "$RELEASE_TITLE" ]] || die "Release title cannot be empty"
+    if (( ${#RELEASE_TITLE} > MAX_TITLE_LEN )); then
+        die "Release title is ${#RELEASE_TITLE} characters — max $MAX_TITLE_LEN: '$RELEASE_TITLE'"
+    fi
+}
+
+# --- Prompt for description (shown in the release body) ---
 prompt_description() {
     echo ""
-    echo "  Beskriv releasen (en linje):"
+    echo "  Beskriv releasen (detaljer, en linje — tom linje åbner editor):"
     read -r -p "  > " desc
 
     if [[ -z "$desc" ]]; then
@@ -133,7 +174,7 @@ update_releases_file() {
     local date_str
     date_str="$(date '+%Y-%m-%d')"
 
-    local new_entry="$NEW_VERSION | $date_str | $BUMP_TYPE | $RELEASE_DESC"
+    local new_entry="$NEW_VERSION | $date_str | $BUMP_TYPE | $RELEASE_TITLE | $RELEASE_DESC"
 
     step "Updating $RELEASES_FILE ..."
     {
@@ -142,7 +183,7 @@ update_releases_file() {
     } > "$RELEASES_FILE.tmp"
     mv "$RELEASES_FILE.tmp" "$RELEASES_FILE"
 
-    info "Added: v$NEW_VERSION ($BUMP_TYPE) — $RELEASE_DESC"
+    info "Added: v$NEW_VERSION ($BUMP_TYPE) — $RELEASE_TITLE"
 }
 
 # --- Update version in Response.java ---
@@ -166,10 +207,10 @@ git_commit_tag_push() {
     # Stage the files we modified
     git add "$RELEASES_FILE" "$response_file"
 
-    git commit -m "release: v$NEW_VERSION — $RELEASE_DESC"
+    git commit -m "release: v$NEW_VERSION — $RELEASE_TITLE"
 
     step "Creating git tag v$NEW_VERSION ..."
-    git tag -a "v$NEW_VERSION" -m "v$NEW_VERSION — $RELEASE_DESC"
+    git tag -a "v$NEW_VERSION" -m "v$NEW_VERSION — $RELEASE_TITLE"
 
     info "Pushing commit + tag..."
     # Errors must stay visible: with "2>/dev/null || true" a failed push went
@@ -182,16 +223,44 @@ git_commit_tag_push() {
     info "Commit + tag v$NEW_VERSION pushed"
 }
 
+# Previous releases: one compact line each, current release excluded.
+recent_releases() {
+    local count=0
+    local line version date type title description
+    while IFS= read -r line; do
+        line="$(trim "$line")"
+        if [[ -z "$line" || "$line" == \#* ]]; then
+            continue
+        fi
+
+        IFS='|' read -r version date type title description <<< "$line"
+        version="$(trim "$version")"
+        type="$(trim "$type")"
+        # Field 4 is the short title in the 5-field format; legacy 4-field
+        # entries only have a description there, which is shown truncated.
+        title="$(trim "$title")"
+
+        if [[ "$version" == "$NEW_VERSION" ]]; then
+            continue
+        fi
+        if (( ${#title} > 70 )); then
+            title="${title:0:67}..."
+        fi
+
+        printf -- '- **v%s** (%s): %s\n' "$version" "$type" "$title"
+        count=$((count + 1))
+        if (( count >= RECENT_RELEASES_LIMIT )); then
+            break
+        fi
+    done < "$RELEASES_FILE"
+}
+
 # --- GitHub Release ---
 github_release() {
     step "Creating GitHub release v$NEW_VERSION ..."
 
-    local changelog
-    changelog="$(grep -v '^#' "$RELEASES_FILE" | awk -F' \\| ' '{desc=$4; gsub(/@[A-Za-z]+/, "`&`", desc); printf "- **v%s** (%s): %s\\n", $1, $3, desc}' | head -5)"
-
-    gh release create "v$NEW_VERSION" \
-        --title "v$NEW_VERSION — $RELEASE_DESC" \
-        --notes "$(cat <<EOF
+    local notes
+    notes="$(cat <<EOF
 ## Cintix Application Server v$NEW_VERSION
 
 **Type:** $BUMP_TYPE release
@@ -199,16 +268,18 @@ github_release() {
 
 ### Description
 $RELEASE_DESC
-
-### Assets
-- \`cintix-application-server-all.jar\` — fat jar with all dependencies (gson, html-engine)
-- \`cintix-application-server.jar\` — slim jar (requires lib/ on classpath)
-
-### Recent releases
-$changelog
-
 EOF
-)" \
+)"
+
+    local recent
+    recent="$(recent_releases)"
+    if [[ -n "$recent" ]]; then
+        notes="$notes"$'\n\n### Recent releases\n'"$recent"
+    fi
+
+    gh release create "v$NEW_VERSION" \
+        --title "v$NEW_VERSION — $RELEASE_TITLE" \
+        --notes "$notes" \
         "$JAR_FILE" \
         "$JAR_SLIM"
 
@@ -218,11 +289,10 @@ EOF
 # --- Confirm ---
 confirm() {
     echo ""
-    echo -e "  ┌─────────────────────────────────────────┐"
-    echo -e "  │  Version:  ${YELLOW}v$NEW_VERSION${NC}                       │"
-    echo -e "  │  Type:     ${CYAN}$BUMP_TYPE${NC}                          │"
-    echo -e "  │  Desc:     ${GREEN}$RELEASE_DESC${NC}  │"
-    echo -e "  └─────────────────────────────────────────┘"
+    echo -e "  Version:  ${YELLOW}v$NEW_VERSION${NC}"
+    echo -e "  Type:     ${CYAN}$BUMP_TYPE${NC}"
+    echo -e "  Title:    ${GREEN}$RELEASE_TITLE${NC}"
+    echo -e "  Desc:     $RELEASE_DESC"
     echo ""
     read -r -p "  Kør release? [y/N] " confirm
     case "$confirm" in
@@ -241,19 +311,26 @@ main() {
         BUMP_TYPE="$1"
         case "$BUMP_TYPE" in
             major|minor|bugfix) ;;
-            *) die "Usage: $0 [major|minor|bugfix] [description]" ;;
+            *) die "Usage: $0 [major|minor|bugfix] [\"short title\"] [\"description\"]" ;;
         esac
+        shift
     else
         BUMP_TYPE="$(prompt_bump_type)"
     fi
 
     NEW_VERSION="$(bump_version "$(current_version)" "$BUMP_TYPE")"
 
-    # Description from command line or prompt
+    # Title + description from command line or prompt
     if [[ $# -ge 2 ]]; then
+        RELEASE_TITLE="$1"
         shift
-        RELEASE_DESC="$*"
+        RELEASE_DESC="$(trim "$*")"
+        validate_title
+        [[ -n "$RELEASE_DESC" ]] || die "Release description cannot be empty"
+    elif [[ $# -eq 1 ]]; then
+        die "Usage: $0 [major|minor|bugfix] [\"short title\"] [\"description\"] — description is required with a title"
     else
+        prompt_title
         prompt_description
     fi
 
@@ -275,4 +352,6 @@ main() {
     echo ""
 }
 
-main "$@"
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    main "$@"
+fi

@@ -3,8 +3,11 @@ package dk.cintix.application.server;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
+import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 
@@ -22,6 +25,9 @@ public class ReleaseScriptTest {
     public void runAll() {
         releaseScript_writesVersionBeforeBuilding();
         releaseScript_doesNotSwallowPushFailures();
+        releaseScript_githubTitleUsesShortTitle();
+        releaseScript_recentReleasesCompact();
+        releaseScript_rejectsTooLongTitle();
         builtJar_serverHeaderMatchesSource();
     }
 
@@ -90,6 +96,135 @@ public class ReleaseScriptTest {
         } catch (Exception e) {
             throw new RuntimeException("releaseScript_doesNotSwallowPushFailures failed", e);
         }
+    }
+
+    public void releaseScript_githubTitleUsesShortTitle() {
+        // Arrange
+        File root = projectRoot();
+        TestSupport.assertTrue(root != null, "Could not locate release.sh from the working directory");
+
+        try {
+            String script = read(new File(root, "release.sh"));
+
+            // Act
+            String titleLine = "--title \"v$NEW_VERSION — $RELEASE_TITLE\"";
+
+            // Assert — the long description belongs in the body, never the title
+            TestSupport.assertTrue(script.contains(titleLine),
+                    "GitHub release title must be the short title: " + titleLine);
+            TestSupport.assertFalse(script.contains("--title \"v$NEW_VERSION — $RELEASE_DESC\""),
+                    "GitHub release title must not use the full description");
+            TestSupport.assertTrue(script.contains("validate_title"),
+                    "release.sh must enforce the short title limit");
+        } catch (Exception e) {
+            throw new RuntimeException("releaseScript_githubTitleUsesShortTitle failed", e);
+        }
+    }
+
+    public void releaseScript_recentReleasesCompact() {
+        // Arrange
+        File root = projectRoot();
+        TestSupport.assertTrue(root != null, "Could not locate release.sh from the working directory");
+
+        try {
+            File fixture = File.createTempFile("releases-fixture", ".txt");
+            fixture.deleteOnExit();
+            String content = "# comment\n"
+                    + "9.9.9 | 2026-12-23 | minor | Current | should not show\n"
+                    + "3.6.1 | 2026-12-19 | bugfix | Legacy four-field description\n"
+                    + "3.6.0 | 2026-11-02 | minor | Chunked bodies | details\n"
+                    + "3.5.0 | 2026-09-27 | minor | Request parsing | details\n"
+                    + "3.4.0 | 2026-09-26 | minor | Old one | details\n";
+            Files.write(fixture.toPath(), content.getBytes(StandardCharsets.UTF_8));
+
+            // Act — source the script and call only the rendering helper
+            Result result = runBash(
+                    "source \"$1\"; RELEASES_FILE=\"$2\"; NEW_VERSION=\"9.9.9\"; recent_releases",
+                    new File(root, "release.sh").getAbsolutePath(),
+                    fixture.getAbsolutePath());
+
+            // Assert
+            TestSupport.assertEquals(0, result.exitCode, "recent_releases failed: " + result.output);
+            TestSupport.assertFalse(result.output.contains("\\n"),
+                    "Recent releases must not contain literal newline escapes: " + result.output);
+            String[] lines = result.output.trim().split("\n");
+            TestSupport.assertEquals(3, lines.length,
+                    "Recent releases should list exactly 3 previous releases: " + result.output);
+            TestSupport.assertEquals("- **v3.6.1** (bugfix): Legacy four-field description", lines[0],
+                    "Legacy 4-field entry should still render its description");
+            TestSupport.assertEquals("- **v3.6.0** (minor): Chunked bodies", lines[1],
+                    "New entry should render its short title only");
+            TestSupport.assertEquals("- **v3.5.0** (minor): Request parsing", lines[2],
+                    "Third previous release should be listed");
+            TestSupport.assertFalse(result.output.contains("9.9.9"),
+                    "Current release must not be listed under Recent releases");
+            TestSupport.assertFalse(result.output.contains("3.4.0"),
+                    "Only the 3 previous releases should be listed");
+        } catch (Exception e) {
+            throw new RuntimeException("releaseScript_recentReleasesCompact failed", e);
+        }
+    }
+
+    public void releaseScript_rejectsTooLongTitle() {
+        // Arrange
+        File root = projectRoot();
+        TestSupport.assertTrue(root != null, "Could not locate release.sh from the working directory");
+
+        try {
+            StringBuilder title = new StringBuilder();
+            for (int i = 0; i < 61; i++) {
+                title.append('x');
+            }
+
+            // Act
+            Result result = runBash(
+                    "source \"$1\"; RELEASE_TITLE=\"$2\"; validate_title",
+                    new File(root, "release.sh").getAbsolutePath(),
+                    title.toString());
+
+            // Assert
+            TestSupport.assertTrue(result.exitCode != 0,
+                    "A title over 60 characters must be rejected: " + result.output);
+            TestSupport.assertTrue(result.output.contains("max 60"),
+                    "Rejection should explain the 60-character limit: " + result.output);
+        } catch (Exception e) {
+            throw new RuntimeException("releaseScript_rejectsTooLongTitle failed", e);
+        }
+    }
+
+    private static final class Result {
+        final int exitCode;
+        final String output;
+
+        Result(int exitCode, String output) {
+            this.exitCode = exitCode;
+            this.output = output;
+        }
+    }
+
+    private static Result runBash(String command, String... args) throws Exception {
+        List<String> cmd = new ArrayList<>();
+        cmd.add("bash");
+        cmd.add("-c");
+        cmd.add(command);
+        cmd.add("release-test");
+        for (String arg : args) {
+            cmd.add(arg);
+        }
+
+        Process process = new ProcessBuilder(cmd)
+                .redirectErrorStream(true)
+                .start();
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        try (InputStream in = process.getInputStream()) {
+            byte[] buffer = new byte[4096];
+            int read;
+            while ((read = in.read(buffer)) > 0) {
+                out.write(buffer, 0, read);
+            }
+        }
+        int exitCode = process.waitFor();
+        return new Result(exitCode, new String(out.toByteArray(), StandardCharsets.UTF_8));
     }
 
     public void builtJar_serverHeaderMatchesSource() {

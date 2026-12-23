@@ -1,9 +1,12 @@
+# Cintix Application Server — Release History
+# Format: VERSION | DATE | TYPE | TITLE | DESCRIPTION
+# Legacy 4-field entries (VERSION | DATE | TYPE | DESCRIPTION) are still read.
 3.6.1 | 2026-12-19 | bugfix | NIO event loop no longer spins on broken pipe — write/upgrade I/O failures disconnect cleanly; per-key loop isolation; WebSocket busy-spin and partial-frame resume fixed; listener and idle-timer hardening
 3.6.0 | 2026-11-02 | minor | Chunked request bodies and Expect: 100-continue; static-file jail hardened; MCP dispatcher fixes; pool leak diagnostics; multi-value parameters
 3.5.0 | 2026-09-27 | minor | Request parsing fixed (URL-decoding, multi-line bodies, Content-Length assembly, UTF-8); PooledDataSource close() returns connection to pool; Server: header version and charset fixes
 3.4.0 | 2026-09-26 | minor | MCP protocol status and authentication planning documented; javadoc build fix
 3.3.0 | 2026-08-21 | minor | Security and hardning of GraphQL
-3.2.1 | 2026-08-02 | bugfix | 3.2.1 | 2026-08-02 | bugfix | Root path routing fixes — @Action(path = "/"), RequestFilter for unmatched paths
+3.2.1 | 2026-08-02 | bugfix | Root path routing fixes — @Action(path = "/"), RequestFilter for unmatched paths
 3.2.0 | 2026-08-02 | minor | Erros regarding ActionPaths
 3.1.2 | 2026-06-19 | bugfix | Fixed variables in response
 3.1.1 | 2026-06-07 | bugfix | Catch SocketException in HTTP read path — prevent endless loop and SEVERE log spam on client connection reset
@@ -12,8 +15,6 @@
 3.0.1 | 2026-06-05 | bugfix | Bugfix merge
 3.0.0 | 2026-06-05 | major | Now with OpenAPI and MCP
 2.0.0 | 2026-05-30 | major | Production hardening — worker pool, thread safety, logging, connection pool, HTTP/1.1, rate limiting, graceful shutdown, health checks, request timeout
-# Cintix Application Server — Release History
-# Format: VERSION | DATE | TYPE | DESCRIPTION
 1.5.0 | 2026-05-30 | minor | Production hardening: worker-thread pool, thread safety, proper logging, connection pool validation, HTTP/1.1 compliance, rate limiting (opt-in), graceful shutdown, health-check endpoint, request timeout
 1.4.0 | 2026-05-28 | minor | NIO keep-alive, partial write handling, WebSocket lifecycle robustness (broadcaster resilience, keepalive ping/pong, IOException cleanup), removed InputStream.available()
 1.3.0 | 2026-05-27 | minor | WebSocket support — annotation-driven, RFC 6455 frame handling, built-in broadcaster, query string passthrough

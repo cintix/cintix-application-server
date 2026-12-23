@@ -20,11 +20,18 @@ Tests use the custom `TestSupport` assertion framework; each class has `runAll()
 ## Release
 
 ```bash
-./release.sh                       # interactive: major/minor/bugfix + description
-./release.sh minor "description"   # non-interactive
+./release.sh                                        # interactive: bump type + short title + description
+./release.sh minor "Short title" "Longer description"   # non-interactive
 ```
 
 Bumps `.releases`, builds fat jar, git tags, pushes, creates GitHub release via `gh`. Version history and past change descriptions live in `.releases` and git log — not here.
+
+**GitHub release format (enforced by `release.sh`):**
+- Title is short and scannable: `vX.Y.Z — <short title>` (max 60 chars), e.g. `v3.0.0 — Now with OpenAPI and MCP`.
+- Details belong in the release body under `### Description`, not in the title.
+- `### Recent releases` lists only the previous 3 releases, one line each.
+- No manual `### Assets` section — GitHub lists attached files itself.
+- `.releases` entry format is `VERSION | DATE | TYPE | TITLE | DESCRIPTION`; legacy 4-field entries are still read.
 
 ## Architecture
 
