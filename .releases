@@ -1,3 +1,4 @@
+3.7.0 | 2026-12-23 | minor | Safe RestHttpRequest injection | Fix cross-request leak in @Inject RestHttpRequest via a thread-scoped RequestContext proxy; inject RestHttpRequest as method parameter without shifting path or body arguments; bypass @Cache and @Static for request-reading endpoints; exclude RestHttpRequest from OpenAPI docs and MCP tool schemas; enforce compact GitHub release format.
 # Cintix Application Server — Release History
 # Format: VERSION | DATE | TYPE | TITLE | DESCRIPTION
 # Legacy 4-field entries (VERSION | DATE | TYPE | DESCRIPTION) are still read.
