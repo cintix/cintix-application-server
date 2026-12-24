@@ -17,6 +17,7 @@ public class RestHttpServerHttp11ComplianceTest {
 
     public void runAll() {
         missingHostHeader_returns400();
+        http10WithoutHostHeader_isAccepted();
         gzipCompression_compressesResponseBody();
         noAcceptEncoding_returnsUncompressed();
         smallResponse_skipsGzip();
@@ -260,6 +261,30 @@ public class RestHttpServerHttp11ComplianceTest {
             serverThread.join(2000);
         } catch (Exception e) {
             throw new RuntimeException("missingHostHeader_returns400 failed", e);
+        }
+    }
+
+    public void http10WithoutHostHeader_isAccepted() {
+        try {
+            RestHttpServer server = createServer();
+            Thread serverThread = startServer(server);
+            int port = server.getPort();
+
+            // Act — HTTP/1.0 does not require a Host header (RFC 7230 §5.4)
+            String response = sendRequest(port,
+                "GET /hello HTTP/1.0\r\nConnection: close\r\n\r\n");
+
+            // Assert
+            TestSupport.assertTrue(response.contains("200 OK"),
+                "HTTP/1.0 without Host should be served, got: " +
+                    response.substring(0, Math.min(response.length(), 200)));
+            TestSupport.assertTrue(extractBody(response).contains("Hello World!"),
+                "HTTP/1.0 response body missing");
+
+            server.setRunning(false);
+            serverThread.join(2000);
+        } catch (Exception e) {
+            throw new RuntimeException("http10WithoutHostHeader_isAccepted failed", e);
         }
     }
 

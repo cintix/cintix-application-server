@@ -23,7 +23,10 @@ public interface RateLimitModule extends Plugin {
         int requests();
         /** Window size in seconds. */
         int perSeconds();
-        /** Header used to identify the client (default: X-Forwarded-For). */
-        String keyHeader() default "X-Forwarded-For";
+        /**
+         * Header used to identify the client. Empty means use the socket remote
+         * address (untrusted headers such as X-Forwarded-For are not used).
+         */
+        String keyHeader() default "";
     }
 }

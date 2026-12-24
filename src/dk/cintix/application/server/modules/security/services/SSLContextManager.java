@@ -18,15 +18,9 @@ import java.util.logging.Logger;
 public class SSLContextManager implements SecurityModule {
 
     private static final Logger logger = Logger.getLogger(SSLContextManager.class.getName());
-    private SignedBy signedBy;
-
-    public SSLContextManager() {
-        signedBy = new SignedBy("Cintix", "Development", "Cintix", "Dalmose", "", "Denmark", "cintix");
-    }
 
     @Override
     public SSLContext getContext(SignedBy signedBy, String key) {
-        this.signedBy = signedBy;
         return getContext(key);
     }
 

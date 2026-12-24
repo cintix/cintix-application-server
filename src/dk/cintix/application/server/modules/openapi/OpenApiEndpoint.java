@@ -2,16 +2,18 @@ package dk.cintix.application.server.modules.openapi;
 
 import dk.cintix.application.server.infrastructure.annotations.Action;
 import dk.cintix.application.server.infrastructure.annotations.GET;
-import dk.cintix.application.server.infrastructure.annotations.Inject;
-import dk.cintix.application.server.modules.http.server.endpoint.RestHttpRequest;
 import dk.cintix.application.server.modules.http.server.services.domain.models.Response;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.logging.Level;
+import java.util.logging.Logger;
 
 public class OpenApiEndpoint {
 
-    @Inject
-    private RestHttpRequest request;
+    private static final Logger logger = Logger.getLogger(OpenApiEndpoint.class.getName());
+    private static final Gson PRETTY_GSON = new GsonBuilder().setPrettyPrinting().create();
 
     private final OpenApiService openApiService;
 
@@ -37,10 +39,14 @@ public class OpenApiEndpoint {
     @Action(path = "/openapi.json")
     public Response openApiSpec() {
         try {
-            Gson gson = new GsonBuilder().setPrettyPrinting().create();
-            return new Response().OK().ContentType("application/json").data(gson.toJson(openApiService.generate()));
+            return new Response().OK().ContentType("application/json")
+                    .data(PRETTY_GSON.toJson(openApiService.generate()));
         } catch (Exception e) {
-            return new Response().InternalServerError().data("{\"error\":\"" + e.getMessage() + "\"}");
+            logger.log(Level.SEVERE, "OpenAPI spec generation failed", e);
+            Map<String, Object> error = new LinkedHashMap<>();
+            error.put("error", "Internal server error");
+            return new Response().InternalServerError().ContentType("application/json")
+                    .data(PRETTY_GSON.toJson(error));
         }
     }
 

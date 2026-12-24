@@ -23,6 +23,8 @@ public class RestHttpRequest {
     private final String contextPath;
     private final String method;
     private final String rawPost;
+    private String remoteAddress;
+    private String protocol = "HTTP/1.1";
 
     public RestHttpRequest(Map<String, String> headers, Map<String, String> queryStrings, Map<String, String> postParams, InputStream inputStream, String method, String contextPath, String rawPost) {
         this(headers, queryStrings, postParams, null, null, inputStream, method, contextPath, rawPost);
@@ -41,8 +43,12 @@ public class RestHttpRequest {
         this.headers = headers;
         this.queryStrings = queryStrings;
         this.postParams = postParams;
-        this.queryStringValues = queryStringValues != null ? queryStringValues : singleValueView(queryStrings);
-        this.postParamValues = postParamValues != null ? postParamValues : singleValueView(postParams);
+        this.queryStringValues = queryStringValues != null
+                ? immutableValueMap(queryStringValues)
+                : immutableSingleValueView(queryStrings);
+        this.postParamValues = postParamValues != null
+                ? immutableValueMap(postParamValues)
+                : immutableSingleValueView(postParams);
         this.inputStream = inputStream;
         this.contextPath = contextPath;
         this.method = method;
@@ -50,16 +56,22 @@ public class RestHttpRequest {
         this.customObjects = new HashMap<>();
     }
 
-    private static Map<String, List<String>> singleValueView(Map<String, String> values) {
+    private static Map<String, List<String>> immutableSingleValueView(Map<String, String> values) {
         Map<String, List<String>> view = new HashMap<>();
         if (values != null) {
             for (Map.Entry<String, String> entry : values.entrySet()) {
-                List<String> single = new ArrayList<>(1);
-                single.add(entry.getValue());
-                view.put(entry.getKey(), single);
+                view.put(entry.getKey(), Collections.singletonList(entry.getValue()));
             }
         }
         return view;
+    }
+
+    private static Map<String, List<String>> immutableValueMap(Map<String, List<String>> source) {
+        Map<String, List<String>> copy = new HashMap<>();
+        for (Map.Entry<String, List<String>> entry : source.entrySet()) {
+            copy.put(entry.getKey(), Collections.unmodifiableList(new ArrayList<>(entry.getValue())));
+        }
+        return copy;
     }
 
     public String getHeader(String key) {
@@ -86,10 +98,7 @@ public class RestHttpRequest {
      */
     public List<String> getQueryStringValues(String key) {
         List<String> values = queryStringValues.get(key);
-        if (values == null) {
-            return Collections.emptyList();
-        }
-        return Collections.unmodifiableList(new ArrayList<>(values));
+        return values == null ? Collections.<String>emptyList() : values;
     }
 
     public String getPost(String key) {
@@ -105,10 +114,7 @@ public class RestHttpRequest {
      */
     public List<String> getPostValues(String key) {
         List<String> values = postParamValues.get(key);
-        if (values == null) {
-            return Collections.emptyList();
-        }
-        return Collections.unmodifiableList(new ArrayList<>(values));
+        return values == null ? Collections.<String>emptyList() : values;
     }
 
     public void addCustom(String key, Object obj){
@@ -154,6 +160,22 @@ public class RestHttpRequest {
 
     public String getMethod() {
         return method;
+    }
+
+    public String getRemoteAddress() {
+        return remoteAddress;
+    }
+
+    public void setRemoteAddress(String remoteAddress) {
+        this.remoteAddress = remoteAddress;
+    }
+
+    public String getProtocol() {
+        return protocol;
+    }
+
+    public void setProtocol(String protocol) {
+        this.protocol = protocol;
     }
 
     public void addHeader(String key, String value) {

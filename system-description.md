@@ -80,7 +80,7 @@ while (server is running) {
 }
 ```
 
-This loop runs on the main thread. All request handling - including database queries - happens on this same thread. This means that slow operations will block the entire server, so it is best suited for quick operations.
+This loop runs on the main thread. Socket reads/writes and request parsing happen on the event-loop thread, while endpoint invocation (including database queries) is offloaded to a worker pool. Workers never touch the `SocketChannel` directly — they hand responses back to the event loop via `InternalClientSession`. The `/health` endpoint runs inline on the event loop so health probes bypass a saturated worker pool.
 
 ### 3.3 The lifecycle of a single request
 
@@ -99,13 +99,13 @@ When a browser connects to the server:
 
 When the browser sends its HTTP request:
 
-1. Up to 5 megabytes of raw bytes are read from the socket into a buffer
-2. `parseRequest()` converts these raw bytes into a `RestHttpRequest` object. The parsing process:
-   - Splits the data into lines
+1. Up to 5 megabytes of raw bytes are read from the socket into a buffer (`RequestAccumulator` handles `Content-Length` and incremental chunked bodies; malformed chunk framing → 400 and close; `toByteArray()` stops at the declared `Content-Length` so extra bytes never join the body)
+2. `parseRequest()` converts these raw bytes into a `RestHttpRequest` object. A malformed request line → 400 and close; an unknown HTTP method → 405 `Method Not Allowed`; an HTTP/1.1 request without a `Host` header → 400 and close (optional for HTTP/1.0). The parsing process:
+   - Splits the header block from the body at the blank line (so the raw body keeps its line breaks and trailing newlines intact)
    - Reads the first line to extract the HTTP method (GET, POST, PUT, DELETE) and the path
-   - Calls `HttpUtil.parseQueryStrings()` to separate the path from query parameters (the part after `?` in a URL)
+   - Calls `HttpUtil.parseQueryStrings()` to separate the path from query parameters (the part after `?` in a URL); a valueless key such as `?jsd` is stored with an empty-string value
    - Calls `HttpUtil.parseHeaderKeys()` to read HTTP headers (like `Content-Type`, `Cookie`, etc.)
-   - Calls `HttpUtil.parsePostFields()` to read any POST body data (form submissions)
+   - Calls `HttpUtil.parsePostFields()` to read any POST body data (form submissions); valueless form keys are stored with an empty-string value, and `!RAW` is the untouched body
 3. `handleRequestMapping()` is called to determine what to do with the request
 
 #### Stage 3: Route and invoke (handleRequestMapping)
@@ -120,7 +120,7 @@ If the URL has `?jsd` appended to it, the server returns JSON documentation abou
 
 If the path matches a file in the `DOCUMENT_ROOT` folder:
 
-- **`.html` or `.htm` files** are processed through the cintix-html-engine. This is a server-side templating system. The HTML file can contain custom tags that get replaced with dynamic content. POST parameters, query string parameters, and template variables (prefixed with `@`) are all merged and passed to the template engine. Query parameters override POST parameters when the same key appears in both.
+- **`.html` or `.htm` files** are processed through the cintix-html-engine. This is a server-side templating system. The HTML file can contain custom tags that get replaced with dynamic content. POST parameters, query string parameters, and template variables (prefixed with `@`, plus exposed without the `@`) are all merged and passed to the template engine; query parameters override POST parameters when the same key appears in both.
 
 - **Other files** (CSS, JavaScript, images, etc.) are served directly. The server determines the correct MIME type (like `text/css` for CSS files or `image/png` for PNG images) using the `MimeTypes` class, which knows about roughly 80 file extensions. Unknown extensions default to `application/octet-stream`.
 
@@ -132,7 +132,7 @@ If the path does not match a static file, the server looks for a matching endpoi
 
 1. First, `locateEndpoint()` tries to find an exact match in the HTTP-method-specific map. The server maintains separate maps for GET, POST, PUT, and DELETE requests.
 
-2. If no exact match is found, it tries regex pattern matching. When an endpoint is registered with a path like `/project/{id}`, `HttpUtil.complieRegexFromPath()` converts `{id}` into a regular expression capture group `(\S+)`, so the path becomes the regex `^(/project/)(\S+)$`. Patterns are sorted longest-first so more specific paths are tried before general ones.
+2. If no exact match is found, it tries regex pattern matching. When an endpoint is registered with a path like `/project/{id}`, `HttpUtil.complieRegexFromPath()` converts `{id}` into a regular expression capture group `([^/]+)`, so the path becomes the regex `^(/project/([^/]+))$`. Patterns are sorted longest-first so more specific paths are tried before general ones.
 
 3. If still no match is found, the server returns a 404 Not Found response.
 
@@ -144,12 +144,12 @@ When a match is found, the server calls `RestActionService.process()`. This is t
 
 After the endpoint method returns a `Response` object:
 
-1. The response is attached to the `InternalClientSession`
+1. The response is attached to the `InternalClientSession` (gzip compression for eligible responses happens on the worker thread, not the event loop)
 2. The channel is registered for `OP_WRITE`
 3. `handleWrite()` calls `response.build()`, which serializes the entire HTTP response to raw bytes (status line + headers + blank line + body)
 4. The bytes are written to the socket
-5. The session is removed from the map
-6. The channel is deregistered and the key is cancelled
+5. If the connection stays alive, the key is re-registered for `OP_READ` with a fresh `InternalClientSession`; otherwise the session is removed from the map and the channel is closed/deregistered
+6. Keep-alive is the HTTP/1.1 default unless either side sends `Connection: close`; HTTP/1.0 keeps the connection only when `Connection: keep-alive` is sent. The server adds `Connection: Keep-Alive` when the response has no `Connection` header.
 
 ### 3.4 The Response object
 
@@ -165,6 +165,10 @@ The `Response` class (`modules/http/server/services/domain/models/Response.java`
 - `Unauthorized()` → HTTP 401
 - `Forbidden()` → HTTP 403
 - `NotFound()` → HTTP 404
+- `MethodNotAllowed()` → HTTP 405
+- `RequestTimeout()` → HTTP 408
+- `PayloadTooLarge()` → HTTP 413
+- `TooManyRequests()` → HTTP 429
 - `InternalServerError()` → HTTP 500
 - `BadGateway()` → HTTP 502
 - `ServiceUnavailable()` → HTTP 503
@@ -173,7 +177,7 @@ The `Response` class (`modules/http/server/services/domain/models/Response.java`
 - `model(object)` — serializes the object to JSON (or another format) using a ModelGenerator. The format is chosen based on the Content-Type header.
 - `data(string)` — sends raw text
 - `Content(byte[])` — sends raw bytes
-- `document(request, "filename.html")` — renders an HTML template through the cintix-html-engine
+- `document(request, "filename.html")` — renders an HTML template through the cintix-html-engine (enforces the same canonical-path document jail as static serving)
 
 **Other methods:**
 - `header(key, value)` — adds a custom HTTP header
@@ -190,15 +194,17 @@ return new Response()
 ```
 
 **The build() method** - When the response needs to be sent over the network, `build()` assembles the raw HTTP response:
-1. Status line: `HTTP/1.1 200 OK\r\n`
+1. Status line: `HTTP/1.1 200 OK\r\n` (with reason phrase)
 2. Date header: current server time
-3. Server header: `Cintix-Application-Server(CAS)/1.5`
-4. Custom headers from `header()` calls
-5. Content-Type header with charset (`utf-8` for text types)
-6. `Connection: Closed\r\n` (the server closes connections after each response)
-7. Content-Length header
+3. Server header: `Cintix-Application-Server(CAS)/3.7`
+4. Custom headers from `header()` calls (CR/LF stripped from header names and values to prevent header injection; headers are UTF-8 encoded)
+5. Content-Type header with charset (`utf-8` for text types), omitted when the caller supplied a Content-Type header in any casing
+6. `Connection` header, omitted when the caller supplied one in any casing; the live server sets `Keep-Alive` or `close` according to HTTP persistence rules
+7. Content-Length header (byte-accurate; bodies are encoded as UTF-8)
 8. Blank line (`\r\n`)
 9. Body bytes
+
+The model-generator registry is a `ConcurrentHashMap`; `getContextGenerators()` returns a read-only view and registration goes through `registerModelGenerator()`. `templateProperties(request, variables)` merges form fields, query strings and variables (with `@name` also exposed as `name`), and is shared by HTML template rendering and static HTML serving.
 
 ### 3.5 `CachedResponse`
 
@@ -208,26 +214,27 @@ The `CachedResponse` class extends `Response`. It overrides `build()` to return 
 
 The file `modules/http/server/endpoint/HttpUtil.java` contains static helper methods that convert raw HTTP text into structured data:
 
-- **`parseQueryStrings(contextPath, queryStrings)`** — splits a URL like `/projects?name=test&page=2` into the path `/projects` and a map of query parameters `{name: "test", page: "2"}`. Handles empty values (keys with no value after the `=` sign).
+- **`parseQueryStrings(contextPath, queryStrings)`** — splits a URL like `/projects?name=test&page=2` into the path `/projects` and a map of query parameters `{name: "test", page: "2"}`. Handles empty values (keys with no value after the `=` sign) and valueless keys (stored as an empty string).
 
 - **`parseHeaderKeys(requestLines, headers, linesProcessed)`** — reads HTTP headers from the request lines. Splits on the first `:` (using limit 2), which is important because some header values contain colons (like `Content-Type: application/json; charset=utf-8`).
 
-- **`parsePostFields(linesProcessed, requestLines, postFields)`** — parses URL-encoded POST data from the body of the request. Also stores the raw unparsed POST body under the key `!RAW`.
+- **`parsePostFields(linesProcessed, requestLines, postFields[, postValues])`** — parses URL-encoded POST data from the body of the request. Form fields are only mined when the content type is `application/x-www-form-urlencoded` or absent; repeated keys are kept in the multi-value map while the single-value map is last-wins; valueless keys map to an empty string. Also stores the raw unparsed POST body under the key `!RAW`. The body-level overload `parsePostFields(String body, contentType, postFields, postValues)` avoids line splitting entirely so line breaks and trailing newlines survive byte-for-byte.
 
-- **`contentTypeMatch(accept, contentType)`** — matches a request's `Accept` header against a content type, converting `*` wildcards to regex patterns.
+- **`contentTypeMatch(accept, contentType)`** — matches a request's `Content-Type` against an endpoint's accepted media types. Matching is case-insensitive, ignores parameters such as `charset`, must cover the whole media type (`text/plain` does not match `text/plainx`), supports comma-separated accept lists, `type/*`, and the full wildcard.
 
-- **`complieRegexFromPath(String path)`** — converts a path pattern like `/project/{id}/task/{taskId}` into a regex like `^(/project/)(\S+)(/task/)(\S+)$`. The values matching `{id}` and `{taskId}` are later extracted and passed as arguments to the endpoint method.
+- **`complieRegexFromPath(String path)`** — converts a path pattern like `/project/{id}/task/{taskId}` into a regex like `^(/project/([^/]+)/task/([^/]+))$`. The values matching `{id}` and `{taskId}` are later extracted and passed as arguments to the endpoint method.
 
 ### 3.7 `MimeTypes.java` - File type detection
 
-The `ContentType(String ext)` method maps file extensions to MIME types. It knows about roughly 80 types: `.html` → `text/html`, `.css` → `text/css`, `.js` → `application/javascript`, `.json` → `application/json`, `.png` → `image/png`, and many more. Unknown extensions return `application/octet-stream`.
+The `ContentType(String ext)` method maps file extensions to MIME types. It lowercases with `Locale.ROOT`, so lookup is immune to unusual JVM default locales. It knows about roughly 80 types: `.html` → `text/html`, `.css` → `text/css`, `.js` → `application/javascript`, `.json` → `application/json`, `.png` → `image/png`, and many more. Unknown extensions return `application/octet-stream`.
 
 ### 3.8 `InternalClientSession.java` - Per-connection state
 
-This is a small class attached to each NIO `SelectionKey`. It holds:
+This is a small class attached to each NIO `SelectionKey`. It holds typed fields rather than a free-form state map:
 - `sessionId` — the unique session identifier
 - `response` — the `Response` object that the read handler builds and the write handler sends
-- `keys` — a `Map<String, Object>` for arbitrary session-scoped data
+- request metadata (`requestProtocol`, `requestConnection`, `requestStartTime`)
+- WebSocket state (`webSocketMode`, `webSocketSession`, `webSocketImpl`, `webSocketPath`, `webSocketBuffer`, fragment opcode/buffer, disconnect flag)
 
 ---
 
@@ -237,12 +244,12 @@ This is a small class attached to each NIO `SelectionKey`. It holds:
 
 When a program calls `addEndpoint("/api/projects", new ProjectApiEndpoint())`, the server scans the endpoint object's class for methods that have routing annotations. This is done using Java reflection — the ability of a program to inspect its own classes and methods at runtime.
 
-For each method in the class, the server checks:
+For each method in the class (including methods inherited from superclasses), the server checks:
 - Does it have an `@Action` annotation? This gives the sub-path.
 - Does it have `@POST`, `@PUT`, or `@DELETE`? If not, it defaults to GET.
 - The full URL path is built by combining the base path (`/api/projects`) with the action path (like `/` or `{id}`).
 
-Both exact paths and regex patterns are registered. The server also generates JSD documentation automatically by inspecting the method's parameters and annotations.
+Both exact paths and regex patterns are registered. The server also generates JSD documentation automatically by inspecting the method's parameters and annotations, using the same hierarchy method discovery as routing so documentation and routes always list the same methods.
 
 ### 4.2 Available annotations
 
@@ -253,7 +260,10 @@ Marks a method as a request handler. `path` is the URL sub-path relative to the 
 Specify which HTTP method the method handles. If none is specified, GET is assumed.
 
 **`@Inject`**
-Marks a field in an endpoint class for dependency injection. Currently, the only injectable type is `RestHttpRequest`. The field holds a thread-scoped proxy that resolves the request bound for the duration of the endpoint method invocation, so concurrent requests sharing one endpoint instance never see each other's request. The proxy is only valid synchronously inside the handler method; accessing it from another thread or after the method returns throws `IllegalStateException`.
+Marks a field in an endpoint class for dependency injection. Automatic request injection only handles `RestHttpRequest` fields: the field receives a thread-scoped proxy that resolves the request bound for the duration of the endpoint method invocation, so concurrent requests sharing one endpoint instance never see each other's request. Fields are discovered across the endpoint's class hierarchy, so a field declared in a parent class is injected too. The proxy is also installed on MCP tool handlers when they are registered. The proxy is only valid synchronously inside the handler method; accessing it from another thread or after the method returns throws `IllegalStateException`. Separately, `RestEndpoint.addInjection(obj)` is a manual dependency-injection path that sets other `@Inject` fields whose declared type is assignable from the object; it never overwrites a `RestHttpRequest` field.
+
+**500 responses**
+Unhandled endpoint exceptions log the unwrapped cause server-side and return a fixed `text/plain` body `Internal server error`. Exception messages and class names are never echoed to clients.
 
 **`@Static`**
 Marks a method whose response should be cached forever (static cache). The response is computed once and reused for all subsequent identical requests.
@@ -269,7 +279,7 @@ A container annotation that holds multiple `@Cache` annotations. This is used in
 The file `modules/http/server/services/RestActionService.java` is the bridge between the HTTP layer and your Java code. Its `process(RestHttpRequest)` method does the following in order:
 
 **Step 1: Inject dependencies**
-It scans the endpoint object's fields for `@Inject` annotations. If a field is of type `RestHttpRequest`, it is assigned a thread-scoped proxy; the actual request is bound to the worker thread right before the handler is invoked and restored afterwards (including when the handler throws). This is how endpoint methods get access to the request data.
+It scans the endpoint object's fields for `@Inject` annotations, walking the class hierarchy so inherited fields are included. If a field is of type `RestHttpRequest`, it is assigned a thread-scoped proxy; the actual request is bound to the worker thread right before the handler is invoked and restored afterwards (including when the handler throws). This is how endpoint methods get access to the request data. The internal `RequestContext` helper is package-private so application code cannot read the current request outside a method parameter or an injected field.
 
 **Step 2: Resolve the method**
 Using `ReflectionUtil.getBestDescribedMethod()`, it finds the most specific declaration of the method. This handles cases where a method is declared in an interface and implemented in a class.
@@ -281,9 +291,9 @@ It looks for `@Static`, `@Cache`, or `@CacheByStatus` annotations and determines
 If the `@Action` annotation specifies a `consume` value, the server checks whether the request's `Content-Type` header matches. If not, a 404 is returned.
 
 **Step 5: Select model generator**
-Based on the content type, the server picks the appropriate `ModelGenerator`:
+The server picks the `ModelGenerator` from the request's `Content-Type` first, then the endpoint's declared `consume` pattern, and finally the default:
 - `application/json` → `JSONGenerator` (uses Gson to serialize Java objects to JSON)
-- Other types → `TextGenerator` (calls `toString()` on the object)
+- Other types → `TextGenerator` (calls `toString()` on the object; non-text casts are not attempted)
 
 **Step 6: Resolve method arguments**
 This is the most complex step. The server needs to turn URL parts and request data into Java objects that can be passed to the method:
@@ -294,16 +304,16 @@ This is the most complex step. The server needs to turn URL parts and request da
 - If the parameter type is not one of the supported primitives, it delegates to the ModelGenerator for POJO (Plain Old Java Object) deserialization.
 
 **Step 7: Check cache**
-If caching is enabled, a cache key is generated by Base64-encoding the method signature and arguments. If a cached response exists for this key, it is returned immediately without invoking the method. Caching is bypassed for endpoints that read the request (a `RestHttpRequest` parameter or an `@Inject RestHttpRequest` field), because the cache key does not include request data such as headers.
+If caching is enabled, a cache key is generated by Base64-encoding the method signature and arguments. If a cached response exists for this key, it is returned immediately without invoking the method. Caching is bypassed for endpoints that read the request (a `RestHttpRequest` parameter or an `@Inject RestHttpRequest` field anywhere in the class hierarchy), because the cache key does not include request data such as headers. During invocation the thread-scoped proxy also records whether the request was accessed; if it was, the response is not stored, so indirect request reads cannot poison the cache either.
 
 **Step 8: Invoke the method**
 The method is called with the resolved arguments: `method.invoke(endpointObject, arguments)`. The return value is expected to be a `Response` object.
 
 **Step 9: Populate cache**
-If the method has caching annotations, the serialized response bytes are stored in the cache for future requests.
+If the method has caching annotations and the request was not accessed during invocation, the serialized response bytes are stored in the cache for future requests.
 
 **Step 10: Error handling**
-If any exception is thrown during this process, a 500 Internal Server Error response is returned with the exception message.
+If any exception is thrown during this process, the unwrapped cause is logged server-side and a 500 Internal Server Error response is returned with a fixed `text/plain` body `Internal server error` — the exception message is never sent to clients.
 
 ### 4.4 `ReflectionUtil.java` - Converting strings to Java types
 
@@ -328,22 +338,22 @@ Opening a new database connection for every request is slow. `PooledDataSource` 
 
 **How it works:**
 
-1. When created, the pool pre-populates itself with a given number of connections (the pool size). Each connection is opened using `DriverManager.getConnection(url, user, password)`.
+1. When created, the pool pre-populates itself with `initialPoolSize` connections (default 5), up to `maxPoolSize` (default 20). Each connection is opened using `DriverManager.getConnection(url, user, password)`.
 
-2. Two lists track connections: `connectionPool` (idle connections ready to use) and `usedConnections` (connections currently in use).
+2. Internal lists track `idlePool` (connections ready to use) and `activeConnections` (checked out), while `pendingConnections` counts in-flight creations/validations so lock-free work still respects `maxPoolSize`.
 
 3. When code calls `getConnection()`:
-   - The pool validates itself (checks for dead connections in both lists)
-   - A connection is removed from `connectionPool` and added to `usedConnections`
-   - The connection is returned to the caller
+   - `getConnection(username, password)` rejects credentials that differ from the pool's configured user/password with a `SQLException`
+   - An idle connection is popped and validated with `isValid()` outside the lock; invalid connections are closed and replaced
+   - Otherwise a new connection is created outside the pool lock if `idle + active + pending < maxPoolSize`
+   - If the pool is exhausted, the caller waits up to `connectionTimeoutMs` (default 30s); the timeout error lists currently borrowed connections with their borrowing thread and age, and their borrow stacks when leak detection (`leakDetectionThresholdMs > 0`) is enabled (stacks are not captured on every borrow otherwise)
+   - The caller receives a logical `Proxy` handle rather than the physical connection
 
-4. When code calls `releaseConnection(connection)`:
-   - The connection is moved from `usedConnections` back to `connectionPool`
-   - It is now available for reuse
+4. Calling `close()` on a logical handle returns the connection to `idlePool`; a stale handle used after release throws. `releaseConnection(connection)` does the same idempotently and also accepts the underlying physical connection. Connections past `maxLifetimeMs` are closed on borrow or release instead of being reused.
 
-5. `validatePool()` runs before every `getConnection()` call. It checks each connection (both idle and used) with `isValid(timeout)`. Dead connections are closed and replaced with new ones.
+5. A background eviction task (interval `evictionIntervalMs`, default 1 minute) enforces `maxIdleTimeMs` (default 10 min) and `maxLifetimeMs` (default 30 min) using per-connection timestamps, and reports leaks past `leakDetectionThresholdMs`.
 
-6. All operations are `synchronized` to prevent race conditions when multiple threads use the pool.
+6. Pool state transitions are `synchronized`; connection creation, validation and closing happen outside the lock. `shutdown()` closes idle and active connections.
 
 ### 5.2 `DataSourceManager.java` - Registry of connection pools
 
@@ -355,7 +365,7 @@ DataSourceManager.addDataSource("jdbc/pipeline", pooledDataSource);
 DataSource ds = DataSourceManager.getInstance("jdbc/pipeline");
 ```
 
-If a name is not found in the local map, it falls back to JNDI lookup at `java:comp/env/<name>`.
+Backed by a `ConcurrentHashMap` for thread-safe concurrent registration and lookup. If a name is not found in the local map, it falls back to a synchronized, double-checked JNDI lookup at `java:comp/env/<name>`.
 
 ### 5.3 `@Entity` and `@InjectConnection` annotations
 
@@ -365,7 +375,7 @@ Two annotations enable the mini-ORM system:
 Placed on entity classes (classes that represent database table rows). The `manager` attribute points to the class that handles database operations for this entity.
 
 **`@InjectConnection`**
-Placed on `Connection` fields inside manager classes. When a manager is created through the EntityManager, the current database connection is automatically assigned to fields marked with this annotation.
+Placed on `Connection` fields inside manager classes, including fields declared in a parent class (field scanning walks the hierarchy). When a manager is created through the EntityManager, the current database connection is automatically assigned to fields marked with this annotation.
 
 ### 5.4 `EntityManager.java` - Creating managers and injecting connections
 
@@ -374,7 +384,7 @@ The `EntityManager` is a factory (a class that creates other objects) for entity
 **`create(Class entityClass)`**
 1. Reads the `@Entity` annotation on the entity class
 2. Instantiates the manager class specified in the annotation
-3. If a connection is provided, scans the manager's fields for `@InjectConnection` and sets them using reflection
+3. If a connection is provided, scans the manager's fields (walking the class hierarchy) for `@InjectConnection` and sets them using reflection
 4. Returns the manager instance
 
 **`instance(Class, Connection)`**
@@ -392,9 +402,9 @@ A database transaction is a group of operations that either all succeed or all f
 
 **Methods:**
 - `beginTransaction()` — sends `BEGIN TRANSACTION` to the database and switches to TRANSACTION mode
-- `commit()` — sends `COMMIT`, permanently saving all changes since `beginTransaction()`, then returns to AUTOCOMMIT mode
-- `rollback()` — sends `ROLLBACK`, undoing all changes since `beginTransaction()`, closes the connection, returns to AUTOCOMMIT mode
-- `close()` — if in TRANSACTION mode and an error occurred, rolls back (but does not close the connection so the transaction context remains). If in AUTOCOMMIT mode, rolls back on error then closes the connection
+- `commit()` — sends `COMMIT`, permanently saving all changes since `beginTransaction()`, then restores auto-commit and returns to AUTOCOMMIT mode; a failure to restore auto-commit is surfaced as a `SQLException` and leaves the transaction state in error mode
+- `rollback()` — sends `ROLLBACK`, undoing all changes since `beginTransaction()`, restores auto-commit and returns to AUTOCOMMIT mode; it does not close the physical connection, and a failure to restore auto-commit is surfaced as a `SQLException`
+- `close()` — rolls back an open transaction (or an error-state transaction) and always closes the underlying connection, even if rollback fails
 
 **Savepoint support:**
 - `generateSavepoint()` — creates a savepoint with a unique name, allowing partial rollbacks within a transaction
@@ -404,8 +414,7 @@ A database transaction is a group of operations that either all succeed or all f
 
 These use the SQL commands `SAVEPOINT SAVE_POINT_<name>` and `ROLLBACK TO SAVE_POINT_<name>`.
 
-**Safety net:**
-The `finalize()` method (called by the Java garbage collector before the object is destroyed) commits and closes the connection if it is still open. This prevents connection leaks.
+There is no `finalize()` safety net; rely on `close()` (it implements `AutoCloseable`).
 
 ### 5.6 `EntityManager.java` (infrastructure version)
 
@@ -431,7 +440,7 @@ The server needs to know where static files are located. This is set with `setDo
 When an HTML file is requested, it is not simply sent as-is. Instead:
 
 1. The file is read from disk
-2. POST parameters, query string parameters, and template variables (from `response.variable()`) are merged into a single property map. If a key exists in both query string and POST data, the query string value wins.
+2. POST parameters, query string parameters, and template variables (from `response.variable()`) are merged into a single property map via `Response.templateProperties(request, variables)`: POST is overridden by query strings, which are overridden by variables, and an `@name` variable is also exposed as `name`.
 3. The HTML content and properties are passed to the cintix-html-engine library
 4. The engine processes the HTML, replacing custom tags with generated content
 5. The final HTML is returned to the browser
@@ -470,9 +479,11 @@ The file `infrastructure/Cache.java` is a generic in-memory key-value store buil
 - `renew(key)` — resets the creation timestamp, extending the TTL
 - `remove(key)` — removes a specific entry
 - `size()` — returns the number of entries
-- `getAll()` — returns all valid entries as a list
+- `getAll()` — returns all valid entries as a list and removes expired ones
 - `clear()` — removes all entries
-- `cleanup()` — removes all expired DYNAMIC entries. STATIC entries are never evicted by cleanup.
+- `cleanup()` — removes all expired DYNAMIC entries. STATIC entries are never evicted by cleanup, and a cache without expiry (`timeToLive = -1`) returns immediately.
+
+Expiry is also checked per entry on `get()`/`contains()`, so an expired entry is never returned even between sweeps. Automatic sweeps triggered by reads are throttled to at most once per second (or once per TTL when the TTL is shorter) so reads stay O(1) instead of scanning the whole map.
 
 **Eviction behavior:**
 When the cache is full (maxItems reached) and a new entry is added, the oldest entry (first key in insertion order) is removed. This is the behavior of `LinkedHashMap` with access-order `false`.
@@ -531,9 +542,13 @@ The `HTTPContentType` inner enum handles `application/json`, `application/xml`, 
 
 **Key features:**
 - **Timeouts**: Read timeout of 32 seconds, connect timeout of 16 seconds
+- **UTF-8**: Request bodies and response/error bodies are encoded and decoded as UTF-8
 - **Custom headers**: A `headersMap` allows setting arbitrary request headers
 - **GZIP support**: Automatically handles gzip-compressed responses by wrapping input streams
 - **Download**: The `download(path)` method returns an `InputStream` for binary file downloads
+- **Error responses**: Non-2xx bodies are read from the error stream (null-safe, decoded as UTF-8)
+- **Redirects**: Followed per connection instance
+- **Connection cleanup**: Underlying connections are disconnected on failures as well as success
 - **Response info**: After a request, you can access the response code, response headers, and redirect location
 
 **Usage example:**
@@ -560,7 +575,7 @@ This data class holds the certificate's subject information:
 - `commonName`, `organizationalUnit`, `organization`
 - `city`, `state`, `country`
 - `alias`
-- `validity` — default is about 9 years (3288 days)
+- `validity` — default is 3 years (1095 days)
 
 Default values identify the certificate as belonging to Cintix in Denmark.
 
@@ -576,12 +591,12 @@ Note: The SSL context is separate from `RestHttpServer`. The server itself runs 
 
 ### 11.1 Automatic API documentation
 
-When a request comes in with `?jsd` appended to the URL, the server returns machine-readable documentation about the endpoint. This is generated by `JsonServiceDescriptionEngine`.
+When a request comes in with `?jsd` appended to the URL, the server returns machine-readable documentation about the endpoint. This is generated by `JsonServiceDescriptionEngine` from the same discovered method list that routing registered (walking the class hierarchy, including inherited non-public methods).
 
 The documentation includes:
 - **Service name and URI**
 - **Actions**: For each method, the HTTP method, URL, accepted content types, and caching strategy
-- **Arguments**: For each method parameter, the name, type, and for complex types, the nested field structure
+- **Arguments**: For each method parameter, the name, type, and for complex types, the nested field structure (`RestHttpRequest` parameters are excluded)
 - **Cache rules**: From `@Cache` and `@Static` annotations
 
 The response is a JSON document describing the entire API surface of the endpoint. This is useful for API discovery and for generating client code.
@@ -621,13 +636,20 @@ The `MockJdbc.java` class in the test directory is a complete mock JDBC implemen
 | Area | Test file | What it checks |
 |------|-----------|----------------|
 | HTTP parsing | `HttpUtilTest` | Query string extraction, header parsing, URL building |
-| Template properties | `ServerPagePropertyMergeTest` | Query parameters override POST parameters |
+| Template properties | `ServerPagePropertyMergeTest` | Query parameters override POST parameters; response variables merge and `@` stripping |
 | Document root | `RestHttpServerPathTest` | Path normalization |
 | Cache keys | `RestActionCacheKeyTest` | Different arguments produce different cache entries |
 | Entity manager | `EntityManagerInjectionTest` | Connection injection into managers |
-| Connection pool | `PooledDataSourceTest` | Pool lifecycle, dead connection replacement |
-| Transactions | `TransactionableConnectionTest` | Commit and rollback behavior |
-| MIME types | `MimeTypesTest` | Type resolution, default for unknowns |
+| Connection pool | `PooledDataSourceTest` | Pool lifecycle, dead connection replacement, idle/lifetime eviction, credential rejection |
+| Transactions | `TransactionableConnectionTest` | Commit and rollback behavior, rollback-on-close, auto-commit restore failure |
+| Connection registry | `DataSourceManagerTest` | Register/remove, concurrent lookup consistency |
+| Outbound HTTP | `HTTPRestClientTest` | UTF-8 request/response and error bodies, connection failure |
+| Certificates | `SignedByTest` | Default validity of 3 years |
+| Response headers | `ResponseHeaderTest` | CR/LF stripping, 405 reason phrase, UTF-8 headers/body, unmodifiable generator registry |
+| Server hardening | `RestHttpServerHardeningTest` | Malformed request line, unknown method, inherited endpoints, late registration, idle sweep |
+| WebSocket protocol | `WebSocketProtocolTest` | Masking, protocol violations, fragmentation, buffer growth, close 1002, queued pong/close, disconnect handler |
+| WebSocket writes | `WebSocketSessionImplTest` | Partial writes, upgrade-before-frame ordering, selector-thread write signaling |
+| MIME types | `MimeTypesTest` | Type resolution, default for unknowns, locale independence |
 | Byte streams | `ByteMemoryStreamTest` | Append behavior, null handling |
 | Cache | `CacheTest` | Store/retrieve, TTL expiry, STATIC vs DYNAMIC |
 
@@ -637,14 +659,14 @@ The `MockJdbc.java` class in the test directory is a complete mock JDBC implemen
 
 ### 13.1 `ByteMemoryStream.java`
 
-A simple byte array accumulator:
-- `writeBytes(byte[] content)` appends bytes to an internal array using `System.arraycopy`
-- `toByteArray()` returns all accumulated bytes
+A byte array accumulator backed by `ByteArrayOutputStream`:
+- `writeBytes(byte[] content)` appends bytes without copying the accumulated buffer each time
+- `toByteArray()` returns a copy of all accumulated bytes
 - Null or empty input is ignored
 
 ### 13.2 `Status.java`
 
-An enum of HTTP status codes with their integer values: `OK(200)`, `Created(201)`, `Accpeted(202)`, `NoContent(204)`, `MovedPermanently(301)`, `MovedTemporary(302)`, `BadRequest(400)`, `Unauthorized(401)`, `Forbidden(403)`, `NotFound(404)`, `InternalServerError(500)`, `BadGateway(502)`, `ServiceUnavailable(503)`, `All(-1)`.
+An enum of HTTP status codes with their integer values: `OK(200)`, `Created(201)`, `Accepted(202)`, `NoContent(204)`, `MovedPermanently(301)`, `MovedTemporary(302)`, `BadRequest(400)`, `Unauthorized(401)`, `Forbidden(403)`, `NotFound(404)`, `MethodNotAllowed(405)`, `TooManyRequests(429)`, `InternalServerError(500)`, `BadGateway(502)`, `ServiceUnavailable(503)`, `All(-1)`.
 
 ---
 
@@ -680,7 +702,7 @@ The `Cache` class provides thread-safe in-memory caching with optional TTL and s
 - Automatic API documentation generation (JSON Service Description)
 
 **Thread model:**
-Everything runs on a single thread — the NIO selector thread. This keeps the design simple but means that slow operations (long database queries, heavy computation) will block the entire server. The library is designed for applications where request handling is quick.
+Socket I/O, parsing and response writing run on the single NIO selector thread; endpoint invocation is dispatched to a worker thread pool (except `/health`, which runs inline). Workers must not touch `SocketChannel` directly — they pass responses back through `InternalClientSession`. WebSocket frames may be enqueued from any thread, but write-interest registration (`SelectionKey.interestOps`) is always applied on the selector thread through `WebSocketService.processPendingWrites()`.
 
 **Dependencies:**
 The only external JARs are Gson (JSON), PostgreSQL JDBC driver, and the cintix-html-engine (server-side rendering). There is no Spring, no Jakarta EE, no external logging framework — just the Java standard library and three small libraries.

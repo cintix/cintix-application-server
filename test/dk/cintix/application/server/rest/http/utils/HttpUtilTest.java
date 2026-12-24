@@ -19,8 +19,12 @@ public class HttpUtilTest {
         parseQueryStrings_plusIsDecodedAsSpace();
         parseQueryStrings_keepsValuelessKey();
         parseQueryStrings_multiValueKeepsEveryValue();
+        parseQueryStrings_keepsValueWhitespace();
+        parsePostFields_keepsValueWhitespace();
         parseHeaderKeys_keepsColonInsideHeaderValue();
         parsePostFields_handlesEmptyAssignedValue();
+        parsePostFields_keepsValuelessKey();
+        parsePostFields_bodyOverloadKeepsBodyIntact();
         parsePostFields_singleLineBodyYieldsFields();
         parsePostFields_multiLineBodyYieldsEveryField();
         parsePostFields_multiLineBodyKeepsRawIntact();
@@ -35,6 +39,8 @@ public class HttpUtilTest {
         parseContentLength_readsDeclaredLength();
         parseContentLength_isCaseInsensitive();
         parseContentLength_returnsMinusOneWhenAbsentOrInvalid();
+        contentTypeMatch_matchesWholeMediaTypeAndIgnoresParameters();
+        contentTypeMatch_rejectsPrefixOnlyMatch();
         buildContextPath_joinsSegmentsWithoutTrailingSlash();
     }
 
@@ -130,6 +136,32 @@ public class HttpUtilTest {
         TestSupport.assertEquals("hello world", query.get("q"), "Plus not decoded as space");
     }
 
+    public void parseQueryStrings_keepsValueWhitespace() {
+        // Arrange — leading and trailing spaces are part of the value
+        Map<String, String> query = new LinkedHashMap<>();
+
+        // Act
+        HttpUtil.parseQueryStrings("/search?q=%20a%20&name=+b+", query);
+
+        // Assert
+        TestSupport.assertEquals(" a ", query.get("q"), "Encoded leading/trailing spaces must survive");
+        TestSupport.assertEquals(" b ", query.get("name"), "Plus-decoded spaces must not be trimmed");
+    }
+
+    public void parsePostFields_keepsValueWhitespace() {
+        // Arrange
+        Map<String, String> headers = new LinkedHashMap<>();
+        Map<String, String> fields = new LinkedHashMap<>();
+        String[] lines = "name=%20x%20&city=+y+\r\n\r\n".split("\n");
+
+        // Act — body-only lines passed directly to the form parser
+        HttpUtil.parsePostFields(0, lines, FORM_CONTENT_TYPE, fields, null);
+
+        // Assert
+        TestSupport.assertEquals(" x ", fields.get("name"), "Encoded form whitespace must survive");
+        TestSupport.assertEquals(" y ", fields.get("city"), "Plus-decoded form spaces must not be trimmed");
+    }
+
     public void parseQueryStrings_keepsValuelessKey() {
         // Arrange
         Map<String, String> query = new LinkedHashMap<>();
@@ -141,6 +173,35 @@ public class HttpUtilTest {
         TestSupport.assertTrue(query.containsKey("jsd"),
                 "Valueless key dropped — the /?jsd documentation switch depends on it");
         TestSupport.assertEquals("", query.get("jsd"), "Valueless key should map to empty string");
+    }
+
+    public void parsePostFields_keepsValuelessKey() {
+        // Arrange — a form key with no '=' mirrors the query-string behaviour
+        Map<String, String> fields = new LinkedHashMap<>();
+
+        // Act
+        HttpUtil.parsePostFields("flag&name=alice", FORM_CONTENT_TYPE, fields, null);
+
+        // Assert
+        TestSupport.assertTrue(fields.containsKey("flag"),
+                "Valueless form key dropped");
+        TestSupport.assertEquals("", fields.get("flag"),
+                "Valueless form key should map to empty string");
+        TestSupport.assertEquals("alice", fields.get("name"),
+                "Field after a valueless key lost");
+    }
+
+    public void parsePostFields_bodyOverloadKeepsBodyIntact() {
+        // Arrange — a body that already includes its trailing newline
+        String body = "line1\r\nline2\r\n";
+        Map<String, String> fields = new LinkedHashMap<>();
+
+        // Act
+        HttpUtil.parsePostFields(body, "application/json", fields, null);
+
+        // Assert — the header/body split must not normalise the raw body
+        TestSupport.assertEquals(body, fields.get("!RAW"),
+                "Body passed directly must stay byte-for-byte intact");
     }
 
     public void parsePostFields_singleLineBodyYieldsFields() {
@@ -373,6 +434,38 @@ public class HttpUtilTest {
         TestSupport.assertEquals(-1L, HttpUtil.parseContentLength(absent), "Absent header should be -1");
         TestSupport.assertEquals(-1L, HttpUtil.parseContentLength(notANumber), "Non-numeric should be -1");
         TestSupport.assertEquals(-1L, HttpUtil.parseContentLength(negative), "Negative should be -1");
+    }
+
+    public void contentTypeMatch_matchesWholeMediaTypeAndIgnoresParameters() {
+        // Arrange / Act / Assert — exact types, wildcards, parameters and case
+        TestSupport.assertTrue(HttpUtil.contentTypeMatch("*/*", "application/json"),
+                "Full wildcard must match any media type");
+        TestSupport.assertTrue(HttpUtil.contentTypeMatch("*/*", "*/*"),
+                "Full wildcard must match the default unknown content type");
+        TestSupport.assertTrue(HttpUtil.contentTypeMatch("application/*", "application/json"),
+                "Subtype wildcard must match the same type");
+        TestSupport.assertTrue(HttpUtil.contentTypeMatch("application/json", "application/json"),
+                "Exact media type must match");
+        TestSupport.assertTrue(HttpUtil.contentTypeMatch("application/json", "application/json; charset=utf-8"),
+                "Media type parameters must be ignored");
+        TestSupport.assertTrue(HttpUtil.contentTypeMatch("Application/JSON", "application/json"),
+                "Media types are case-insensitive");
+        TestSupport.assertTrue(HttpUtil.contentTypeMatch("text/plain, application/json", "application/json"),
+                "Comma-separated accept list must match any entry");
+        TestSupport.assertFalse(HttpUtil.contentTypeMatch("application/json", "*/*"),
+                "A concrete range must not match the unknown default content type");
+        TestSupport.assertFalse(HttpUtil.contentTypeMatch("application/json", "text/plain"),
+                "Different media types must not match");
+    }
+
+    public void contentTypeMatch_rejectsPrefixOnlyMatch() {
+        // Arrange / Act / Assert — a subtype that merely starts with the accepted one
+        TestSupport.assertFalse(HttpUtil.contentTypeMatch("text/plain", "text/plainx"),
+                "text/plain must not match text/plainx");
+        TestSupport.assertFalse(HttpUtil.contentTypeMatch("application/json", "application/jsonp"),
+                "application/json must not match application/jsonp");
+        TestSupport.assertFalse(HttpUtil.contentTypeMatch("application/*", "text/plain"),
+                "Subtype wildcard must be scoped to its type");
     }
 
     public void buildContextPath_joinsSegmentsWithoutTrailingSlash() {

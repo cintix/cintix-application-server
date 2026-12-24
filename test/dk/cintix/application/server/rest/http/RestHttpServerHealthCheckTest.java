@@ -24,6 +24,7 @@ public class RestHttpServerHealthCheckTest {
         healthEndpoint_returns503WhenAnyDown();
         healthEndpoint_bypassesWorkerPool();
         healthEndpoint_includesUptime();
+        healthEndpoint_escapesSpecialCharactersInProbeOutput();
     }
 
     private String sendRequest(int port, String httpRequest) throws Exception {
@@ -165,6 +166,39 @@ public class RestHttpServerHealthCheckTest {
             t.join(3000);
         } catch (Exception e) {
             throw new RuntimeException("healthEndpoint_includesUptime failed", e);
+        }
+    }
+
+    public void healthEndpoint_escapesSpecialCharactersInProbeOutput() {
+        try {
+            // Arrange — probe output with characters that break hand-rolled JSON
+            String probeName = "db\"primary";
+            String probeResult = "line1\n\"quoted\"\\";
+            RestHttpServer server = new RestHttpServer() {};
+            server.addHealthCheck(new StubHealthCheck(probeName, probeResult));
+            server.bind(new InetSocketAddress(0));
+            Thread t = new Thread(() -> { try { server.startServer(); } catch (Exception e) {} });
+            t.setDaemon(true);
+            t.start();
+            Thread.sleep(100);
+            int port = server.getPort();
+
+            // Act
+            String response = sendRequest(port,
+                "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+
+            // Assert — the document parses and round-trips the probe output
+            String body = response.substring(response.indexOf("\r\n\r\n") + 4);
+            java.util.Map<?, ?> parsed = new com.google.gson.Gson().fromJson(body, java.util.Map.class);
+            TestSupport.assertTrue(parsed != null, "Health response must be valid JSON: " + body);
+            TestSupport.assertEquals("DOWN", parsed.get("status"), "Status should be DOWN");
+            TestSupport.assertEquals(probeResult, parsed.get(probeName),
+                    "Probe output must survive JSON encoding/decoding: " + body);
+
+            server.setRunning(false);
+            t.join(3000);
+        } catch (Exception e) {
+            throw new RuntimeException("healthEndpoint_escapesSpecialCharactersInProbeOutput failed", e);
         }
     }
 }

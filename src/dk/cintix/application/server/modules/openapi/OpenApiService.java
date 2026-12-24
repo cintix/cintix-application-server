@@ -1,5 +1,6 @@
 package dk.cintix.application.server.modules.openapi;
 
+import dk.cintix.application.server.infrastructure.ReflectionUtil;
 import dk.cintix.application.server.infrastructure.annotations.Action;
 import dk.cintix.application.server.infrastructure.annotations.ApiDoc;
 import dk.cintix.application.server.infrastructure.annotations.ApiParam;
@@ -69,30 +70,33 @@ public class OpenApiService {
             Map<String, RestEndpoint> endpointMap = methodEntry.getValue();
 
             for (Map.Entry<String, RestEndpoint> entry : endpointMap.entrySet()) {
-                String key = entry.getKey();
-                if (key.startsWith("^")) {
+                String path = entry.getKey();
+                if (path.startsWith("^")) {
                     continue;
                 }
                 RestEndpoint endpoint = entry.getValue();
-                Method method = endpoint.getMethod();
+                Method method = endpoint.getResolvedMethod();
                 Action action = method.getAnnotation(Action.class);
+                if (action == null) {
+                    action = endpoint.getMethod().getAnnotation(Action.class);
+                }
                 if (action == null) {
                     continue;
                 }
 
-                String path = action.path();
                 if (!paths.containsKey(path)) {
                     paths.put(path, new LinkedHashMap<>());
                 }
                 @SuppressWarnings("unchecked")
                 Map<String, Object> pathOps = (Map<String, Object>) paths.get(path);
-                pathOps.put(httpMethod, operation(method, action, httpMethod, endpoint.getObject().getClass()));
+                pathOps.put(httpMethod, operation(method, action, httpMethod, endpoint.getObject().getClass(), path));
             }
         }
         return paths;
     }
 
-    private Map<String, Object> operation(Method method, Action action, String httpMethod, Class<?> handlerClass) {
+    private Map<String, Object> operation(Method method, Action action, String httpMethod,
+            Class<?> handlerClass, String path) {
         Map<String, Object> op = new LinkedHashMap<>();
 
         ApiDoc doc = method.getAnnotation(ApiDoc.class);
@@ -110,14 +114,14 @@ public class OpenApiService {
         op.put("tags", tags);
 
         // Parameters from {placeholders} with @ApiParam enrichment
-        List<Map<String, Object>> params = buildParams(method, action);
+        List<Map<String, Object>> params = buildParams(method, path);
         if (!params.isEmpty()) {
             op.put("parameters", params);
         }
 
         // Request body for POST/PUT — auto-generate schema from body params
         if ("post".equals(httpMethod) || "put".equals(httpMethod)) {
-            List<Parameter> bodyParams = getBodyParameters(method, action);
+            List<Parameter> bodyParams = getBodyParameters(method, path);
             if (!bodyParams.isEmpty()) {
                 Map<String, Object> body = buildRequestBody(method, bodyParams, doc);
                 op.put("requestBody", body);
@@ -136,9 +140,9 @@ public class OpenApiService {
     /**
      * Builds path parameter definitions, enriched with @ApiParam annotations.
      */
-    private List<Map<String, Object>> buildParams(Method method, Action action) {
+    private List<Map<String, Object>> buildParams(Method method, String path) {
         List<Map<String, Object>> params = new ArrayList<>();
-        java.util.regex.Matcher matcher = java.util.regex.Pattern.compile("\\{(\\w+)\\}").matcher(action.path());
+        java.util.regex.Matcher matcher = java.util.regex.Pattern.compile("\\{(\\w+)\\}").matcher(path);
         while (matcher.find()) {
             String paramName = matcher.group(1);
             Map<String, Object> p = new LinkedHashMap<>();
@@ -164,9 +168,9 @@ public class OpenApiService {
     /**
      * Returns method parameters that are NOT path variables — these form the request body.
      */
-    private List<Parameter> getBodyParameters(Method method, Action action) {
+    private List<Parameter> getBodyParameters(Method method, String path) {
         List<Parameter> bodyParams = new ArrayList<>();
-        java.util.regex.Matcher matcher = java.util.regex.Pattern.compile("\\{(\\w+)\\}").matcher(action.path());
+        java.util.regex.Matcher matcher = java.util.regex.Pattern.compile("\\{(\\w+)\\}").matcher(path);
         int pathParamCount = 0;
         while (matcher.find()) {
             pathParamCount++;
@@ -194,7 +198,7 @@ public class OpenApiService {
         Map<String, Object> body = new LinkedHashMap<>();
         String bodyDesc = (doc != null && !doc.requestBody().isEmpty()) ? doc.requestBody() : "Request body";
         body.put("description", bodyDesc);
-        body.put("required", bodyParams.size() == 1 ? false : true);
+        body.put("required", !bodyParams.isEmpty());
 
         Map<String, Object> properties = new LinkedHashMap<>();
         List<String> requiredList = new ArrayList<>();
@@ -354,10 +358,18 @@ public class OpenApiService {
                 }
 
                 Map<String, Object> schemaProps = new LinkedHashMap<>();
-                for (java.lang.reflect.Field field : cls.getDeclaredFields()) {
-                    Map<String, Object> fieldSchema = new LinkedHashMap<>();
-                    fieldSchema.put("type", jsonSchemaType(field.getType()));
-                    schemaProps.put(field.getName(), fieldSchema);
+                for (Class<?> current = cls; current != null && current != Object.class; current = current.getSuperclass()) {
+                    for (java.lang.reflect.Field field : current.getDeclaredFields()) {
+                        if (java.lang.reflect.Modifier.isStatic(field.getModifiers()) || field.isSynthetic()) {
+                            continue;
+                        }
+                        if (schemaProps.containsKey(field.getName())) {
+                            continue;
+                        }
+                        Map<String, Object> fieldSchema = new LinkedHashMap<>();
+                        fieldSchema.put("type", jsonSchemaType(field.getType()));
+                        schemaProps.put(field.getName(), fieldSchema);
+                    }
                 }
                 if (!schemaProps.isEmpty()) {
                     schemaDef.put("properties", schemaProps);

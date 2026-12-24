@@ -3,6 +3,7 @@ package dk.cintix.application.server.rest.http;
 import dk.cintix.application.server.TestSupport;
 import dk.cintix.application.server.modules.http.server.endpoint.WebSocketSessionImpl;
 import dk.cintix.application.server.modules.http.server.services.domain.models.WebSocketSession;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.net.SocketAddress;
 import java.nio.ByteBuffer;
@@ -22,6 +23,107 @@ public class WebSocketSessionImplTest {
 
     public void runAll() {
         writePending_zeroByteWrite_doesNotSpinAndResumesRemainingBytes();
+        enqueueRaw_isWrittenAheadOfFrames();
+        enqueueFromOtherThread_signalsWithoutMutatingInterestOps();
+    }
+
+    public void enqueueFromOtherThread_signalsWithoutMutatingInterestOps() {
+        // Arrange — a session with a write signal that hands work to the selector thread
+        Selector selector = null;
+        try {
+            selector = Selector.open();
+            java.nio.channels.SocketChannel keyChannel = java.nio.channels.SocketChannel.open();
+            keyChannel.configureBlocking(false);
+            SelectionKey key = keyChannel.register(selector, SelectionKey.OP_READ);
+            FakeSocketChannel channel = new FakeSocketChannel();
+            WebSocketSession session = new WebSocketSession("ws-3", "127.0.0.1:0");
+            final java.util.List<WebSocketSessionImpl> signaled = new java.util.concurrent.CopyOnWriteArrayList<>();
+            final WebSocketSessionImpl impl = new WebSocketSessionImpl(channel, key, session,
+                    new WebSocketSessionImpl.WriteSignal() {
+                        @Override
+                        public void onWriteQueued(WebSocketSessionImpl queued) {
+                            signaled.add(queued);
+                        }
+                    });
+
+            // Act — a broadcast enqueues from a non-selector thread
+            Thread producer = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    impl.enqueueText("hello");
+                }
+            });
+            producer.start();
+            producer.join();
+
+            // Assert — the signal queues the work; interestOps is untouched
+            TestSupport.assertEquals(1, signaled.size(), "Write signal must be notified once");
+            TestSupport.assertTrue(signaled.get(0) == impl, "Signal must receive the queued session");
+            TestSupport.assertEquals(SelectionKey.OP_READ, key.interestOps(),
+                    "Enqueue must not mutate interestOps off the selector thread");
+
+            // Act — the selector thread applies pending writes
+            for (WebSocketSessionImpl queued : signaled) {
+                queued.enableWriteInterest();
+            }
+
+            // Assert
+            TestSupport.assertEquals(SelectionKey.OP_READ | SelectionKey.OP_WRITE, key.interestOps(),
+                    "Selector thread must enable write interest");
+            selector.close();
+        } catch (Exception e) {
+            throw new RuntimeException("enqueueFromOtherThread_signalsWithoutMutatingInterestOps failed", e);
+        } finally {
+            if (selector != null) {
+                try {
+                    selector.close();
+                } catch (IOException ignored) {
+                }
+            }
+        }
+    }
+
+    public void enqueueRaw_isWrittenAheadOfFrames() {
+        // Arrange
+        Selector selector = null;
+        try {
+            selector = Selector.open();
+            java.nio.channels.SocketChannel keyChannel = java.nio.channels.SocketChannel.open();
+            keyChannel.configureBlocking(false);
+            SelectionKey key = keyChannel.register(selector, SelectionKey.OP_READ);
+            FakeSocketChannel channel = new FakeSocketChannel();
+            WebSocketSession session = new WebSocketSession("ws-2", "127.0.0.1:0");
+            WebSocketSessionImpl impl = new WebSocketSessionImpl(channel, key, session);
+
+            impl.enqueueRaw("HTTP/1.1 101 Switching Protocols\r\n\r\n"
+                    .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            impl.enqueueText("hello");
+
+            // Act
+            channel.writeResults.add(Integer.MAX_VALUE);
+            channel.writeResults.add(Integer.MAX_VALUE);
+            impl.writePending();
+
+            // Assert — the handshake must precede the first frame
+            String written = new String(channel.captured.toByteArray(),
+                    java.nio.charset.StandardCharsets.UTF_8);
+            TestSupport.assertTrue(written.startsWith("HTTP/1.1 101 Switching Protocols\r\n\r\n"),
+                    "Handshake bytes must be written first, got: " + written);
+            TestSupport.assertTrue(written.endsWith("hello"),
+                    "Frame must follow the handshake, got: " + written);
+            TestSupport.assertEquals(SelectionKey.OP_READ, key.interestOps(),
+                    "Key should drop OP_WRITE once the queue is empty");
+            selector.close();
+        } catch (Exception e) {
+            throw new RuntimeException("enqueueRaw_isWrittenAheadOfFrames failed", e);
+        } finally {
+            if (selector != null) {
+                try {
+                    selector.close();
+                } catch (IOException ignored) {
+                }
+            }
+        }
     }
 
     public void writePending_zeroByteWrite_doesNotSpinAndResumesRemainingBytes() {
@@ -82,6 +184,7 @@ public class WebSocketSessionImplTest {
     private static class FakeSocketChannel extends SocketChannel {
 
         final Deque<Integer> writeResults = new ArrayDeque<>();
+        final ByteArrayOutputStream captured = new ByteArrayOutputStream();
         int bytesWritten = 0;
 
         FakeSocketChannel() {
@@ -101,7 +204,13 @@ public class WebSocketSessionImplTest {
             Integer scripted = writeResults.pollFirst();
             int n = scripted == null ? 0 : Math.min(scripted, src.remaining());
             if (n > 0) {
-                src.position(src.position() + n);
+                int start = src.position();
+                byte[] chunk = new byte[n];
+                ByteBuffer duplicate = src.duplicate();
+                duplicate.position(start);
+                duplicate.get(chunk);
+                captured.write(chunk, 0, n);
+                src.position(start + n);
                 bytesWritten += n;
             }
             return n;

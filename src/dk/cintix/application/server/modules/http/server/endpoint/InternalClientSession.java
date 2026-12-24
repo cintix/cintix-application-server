@@ -1,9 +1,9 @@
 package dk.cintix.application.server.modules.http.server.endpoint;
 
 import dk.cintix.application.server.modules.http.server.services.domain.models.Response;
+import dk.cintix.application.server.modules.http.server.services.domain.models.WebSocketSession;
+import java.io.ByteArrayOutputStream;
 import java.nio.ByteBuffer;
-import java.util.LinkedHashMap;
-import java.util.Map;
 
 /**
  *
@@ -15,7 +15,20 @@ public class InternalClientSession {
     private Response response;
     private ByteBuffer writeBuffer;
     private RequestAccumulator readAccumulator;
-    private final Map<String, Object> keys = new LinkedHashMap<>();
+
+    private long lastReadTime;
+    private String requestConnection;
+    private String requestProtocol;
+    private long requestStartTime;
+
+    private boolean webSocketMode;
+    private WebSocketSession webSocketSession;
+    private WebSocketSessionImpl webSocketImpl;
+    private String webSocketPath;
+    private ByteBuffer webSocketBuffer;
+    private Integer fragmentOpcode;
+    private ByteArrayOutputStream fragmentBuffer;
+    private boolean webSocketDisconnectRequested;
 
     public InternalClientSession() {
     }
@@ -43,10 +56,6 @@ public class InternalClientSession {
 
     public void setResponse(Response response) {
         this.response = response;
-    }
-
-    public void add(String key, Object obj) {
-        keys.put(key, obj);
     }
 
     /**
@@ -80,11 +89,100 @@ public class InternalClientSession {
         this.writeBuffer = writeBuffer;
     }
 
-    public Object get(String key) {
-        if (keys.containsKey(key)) {
-            return keys.get(key);
-        }
-        return null;
+    public long getLastReadTime() {
+        return lastReadTime;
+    }
+
+    public void setLastReadTime(long lastReadTime) {
+        this.lastReadTime = lastReadTime;
+    }
+
+    public String getRequestConnection() {
+        return requestConnection;
+    }
+
+    public void setRequestConnection(String requestConnection) {
+        this.requestConnection = requestConnection;
+    }
+
+    public String getRequestProtocol() {
+        return requestProtocol;
+    }
+
+    public void setRequestProtocol(String requestProtocol) {
+        this.requestProtocol = requestProtocol;
+    }
+
+    public long getRequestStartTime() {
+        return requestStartTime;
+    }
+
+    public void setRequestStartTime(long requestStartTime) {
+        this.requestStartTime = requestStartTime;
+    }
+
+    public boolean isWebSocketMode() {
+        return webSocketMode;
+    }
+
+    public void setWebSocketMode(boolean webSocketMode) {
+        this.webSocketMode = webSocketMode;
+    }
+
+    public WebSocketSession getWebSocketSession() {
+        return webSocketSession;
+    }
+
+    public void setWebSocketSession(WebSocketSession webSocketSession) {
+        this.webSocketSession = webSocketSession;
+    }
+
+    public WebSocketSessionImpl getWebSocketImpl() {
+        return webSocketImpl;
+    }
+
+    public void setWebSocketImpl(WebSocketSessionImpl webSocketImpl) {
+        this.webSocketImpl = webSocketImpl;
+    }
+
+    public String getWebSocketPath() {
+        return webSocketPath;
+    }
+
+    public void setWebSocketPath(String webSocketPath) {
+        this.webSocketPath = webSocketPath;
+    }
+
+    public ByteBuffer getWebSocketBuffer() {
+        return webSocketBuffer;
+    }
+
+    public void setWebSocketBuffer(ByteBuffer webSocketBuffer) {
+        this.webSocketBuffer = webSocketBuffer;
+    }
+
+    public Integer getFragmentOpcode() {
+        return fragmentOpcode;
+    }
+
+    public void setFragmentOpcode(Integer fragmentOpcode) {
+        this.fragmentOpcode = fragmentOpcode;
+    }
+
+    public ByteArrayOutputStream getFragmentBuffer() {
+        return fragmentBuffer;
+    }
+
+    public void setFragmentBuffer(ByteArrayOutputStream fragmentBuffer) {
+        this.fragmentBuffer = fragmentBuffer;
+    }
+
+    public boolean isWebSocketDisconnectRequested() {
+        return webSocketDisconnectRequested;
+    }
+
+    public void setWebSocketDisconnectRequested(boolean webSocketDisconnectRequested) {
+        this.webSocketDisconnectRequested = webSocketDisconnectRequested;
     }
 
     @Override

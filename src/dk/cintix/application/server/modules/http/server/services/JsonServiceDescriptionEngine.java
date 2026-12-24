@@ -7,7 +7,6 @@ import java.util.logging.Logger;
 import dk.cintix.application.server.infrastructure.ReflectionUtil;
 import dk.cintix.application.server.infrastructure.Status;
 import dk.cintix.application.server.infrastructure.annotations.Action;
-import dk.cintix.application.server.infrastructure.annotations.CacheByStatus;
 import dk.cintix.application.server.infrastructure.annotations.DELETE;
 import dk.cintix.application.server.infrastructure.annotations.POST;
 import dk.cintix.application.server.infrastructure.annotations.PUT;
@@ -15,6 +14,7 @@ import dk.cintix.application.server.infrastructure.annotations.Static;
 import dk.cintix.application.server.modules.http.server.services.jsd.models.ArgumentDefinition;
 import dk.cintix.application.server.modules.http.server.services.jsd.models.Cache;
 import dk.cintix.application.server.modules.http.server.services.jsd.models.ModelDefinition;
+import dk.cintix.application.server.modules.http.server.endpoint.RestHttpRequest;
 import dk.cintix.application.server.modules.http.server.services.jsd.models.Service;
 import dk.cintix.application.server.modules.http.server.services.jsd.models.ServiceAction;
 import java.lang.reflect.Field;
@@ -37,15 +37,30 @@ public class JsonServiceDescriptionEngine {
      * @return
      */
     public static Service generateServiceDefination(String uri, String name, Object endpointObject) {
+        java.util.List<Method> discovered = new java.util.ArrayList<>();
+        for (Method method : ReflectionUtil.getEndpointMethods(endpointObject.getClass())) {
+            Method readFrom = ReflectionUtil.getBestDescribedMethod(method, endpointObject);
+            if (readFrom.isAnnotationPresent(Action.class)) {
+                discovered.add(readFrom);
+            }
+        }
+        return generateServiceDefination(uri, name, endpointObject, discovered);
+    }
+
+    /**
+     * Builds the service description from the methods already discovered for
+     * routing, so documentation and routing can never disagree about which
+     * methods (including inherited ones) are registered.
+     */
+    public static Service generateServiceDefination(String uri, String name, Object endpointObject,
+            java.util.List<Method> actionMethods) {
         Class endpoint = endpointObject.getClass();
 
         Service service = new Service();
         service.setName((name != null) ? name : endpoint.getSimpleName());
         service.setUri(uri);
 
-        Method[] methods = endpoint.getMethods();
-        for (Method methodOrginal : methods) {
-            Method method = ReflectionUtil.getBestDescribedMethod(methodOrginal, endpointObject);
+        for (Method method : actionMethods) {
             if (method.getAnnotation(Action.class) != null) {
                 Action action = method.getAnnotation(Action.class);
 
@@ -63,6 +78,9 @@ public class JsonServiceDescriptionEngine {
                 }
 
                 for (Parameter parameter : method.getParameters()) {
+                    if (RestHttpRequest.class.equals(parameter.getType())) {
+                        continue;
+                    }
                     ArgumentDefinition definition = getArgumentDefinition(parameter.getName(), parameter.getType());
                     serviceAction.addArgument(definition);
                 }
@@ -75,17 +93,15 @@ public class JsonServiceDescriptionEngine {
                     serviceAction.addCache(cache);
                 }
 
-                if (method.getAnnotation(CacheByStatus.class) != null) {
-                    dk.cintix.application.server.infrastructure.annotations.Cache[] caches = method.getAnnotation(CacheByStatus.class).value();
-                    for (dk.cintix.application.server.infrastructure.annotations.Cache cache : caches) {
-                        for (Status stat : cache.status()) {
-                            Cache c = new Cache();
-                            c.setDescription("Cache for " + ((stat == Status.All) ? " all statuses" : stat.name()));
-                            c.setTimeToLive(cache.timeToLive());
-                            c.setStatus(stat);
-                            serviceAction.addCache(c);
-                        }
-
+                dk.cintix.application.server.infrastructure.annotations.Cache[] cacheRules =
+                        method.getAnnotationsByType(dk.cintix.application.server.infrastructure.annotations.Cache.class);
+                for (dk.cintix.application.server.infrastructure.annotations.Cache cache : cacheRules) {
+                    for (Status stat : cache.status()) {
+                        Cache c = new Cache();
+                        c.setDescription("Cache for " + ((stat == Status.All) ? " all statuses" : stat.name()));
+                        c.setTimeToLive(cache.timeToLive());
+                        c.setStatus(stat);
+                        serviceAction.addCache(c);
                     }
                 }
 
@@ -103,6 +119,10 @@ public class JsonServiceDescriptionEngine {
      * @return
      */
     private static ArgumentDefinition getArgumentDefinition(String name, Class obj) {
+        return getArgumentDefinition(name, obj, new java.util.HashSet<Class<?>>());
+    }
+
+    private static ArgumentDefinition getArgumentDefinition(String name, Class obj, java.util.Set<Class<?>> visiting) {
         ArgumentDefinition definition = new ArgumentDefinition();
         definition.setName(name);
 
@@ -126,14 +146,28 @@ public class JsonServiceDescriptionEngine {
         }
 
         try {
-            Field[] declaredFields = obj.getDeclaredFields();
             definition.setType("class");
-            ModelDefinition modelDefinition = new ModelDefinition();
-            for (Field field : declaredFields) {
-                modelDefinition.addDefinition(getArgumentDefinition(field.getName(), field.getType()));
+            if (!visiting.add(obj)) {
+                return definition;
             }
-
-            definition.setModel(modelDefinition);
+            try {
+                ModelDefinition modelDefinition = new ModelDefinition();
+                for (Class<?> current = obj; current != null && current != Object.class; current = current.getSuperclass()) {
+                    for (Field field : current.getDeclaredFields()) {
+                        if (java.lang.reflect.Modifier.isStatic(field.getModifiers()) || field.isSynthetic()) {
+                            continue;
+                        }
+                        ArgumentDefinition fieldDefinition =
+                                getArgumentDefinition(field.getName(), field.getType(), visiting);
+                        if (fieldDefinition != null) {
+                            modelDefinition.addDefinition(fieldDefinition);
+                        }
+                    }
+                }
+                definition.setModel(modelDefinition);
+            } finally {
+                visiting.remove(obj);
+            }
             return definition;
         } catch (Exception ex) {
             logger.log(Level.WARNING, "Failed to generate service definition", ex);

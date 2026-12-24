@@ -1,37 +1,35 @@
-package dk.cintix.application.server.modules.http.server.endpoint;
+package dk.cintix.application.server.modules.http.server.services;
 
+import dk.cintix.application.server.modules.http.server.endpoint.RestHttpRequest;
 import java.io.InputStream;
 import java.util.List;
 import java.util.Map;
 
 /**
- * Thread-scoped access to the request being handled. The injected
- * {@code @Inject RestHttpRequest} field holds {@link #proxy()} so concurrent
- * requests sharing an endpoint instance never see each other's request.
+ * Thread-scoped access to the request being handled. Package-private on
+ * purpose: endpoints must read the request through a {@code RestHttpRequest}
+ * method parameter or an {@code @Inject RestHttpRequest} field, so request
+ * access is detectable and caches never serve another client's response.
  */
-public final class RequestContext {
+final class RequestContext {
 
-    private static final ThreadLocal<RestHttpRequest> CURRENT = new ThreadLocal<>();
+    private static final ThreadLocal<Scope> CURRENT = new ThreadLocal<>();
     private static final RestHttpRequest PROXY = new Proxy();
 
     private RequestContext() {
     }
 
-    public static RestHttpRequest proxy() {
+    static RestHttpRequest proxy() {
         return PROXY;
     }
 
-    public static RestHttpRequest currentRequest() {
-        return CURRENT.get();
-    }
-
-    public static RestHttpRequest bind(RestHttpRequest request) {
-        RestHttpRequest previous = CURRENT.get();
-        CURRENT.set(request);
+    static Scope bind(RestHttpRequest request) {
+        Scope previous = CURRENT.get();
+        CURRENT.set(new Scope(request));
         return previous;
     }
 
-    public static void restore(RestHttpRequest previous) {
+    static void restore(Scope previous) {
         if (previous == null) {
             CURRENT.remove();
         } else {
@@ -39,19 +37,38 @@ public final class RequestContext {
         }
     }
 
+    static boolean currentRequestWasAccessed() {
+        Scope scope = CURRENT.get();
+        return scope != null && scope.accessed;
+    }
+
     private static RestHttpRequest current() {
-        RestHttpRequest request = CURRENT.get();
-        if (request == null) {
+        Scope scope = CURRENT.get();
+        if (scope == null || scope.request == null) {
             throw new IllegalStateException(
                     "RestHttpRequest is only available on the thread invoking the request handler");
         }
-        return request;
+        scope.accessed = true;
+        return scope.request;
+    }
+
+    static final class Scope {
+
+        final RestHttpRequest request;
+        boolean accessed;
+
+        Scope(RestHttpRequest request) {
+            this.request = request;
+        }
     }
 
     private static final class Proxy extends RestHttpRequest {
 
         Proxy() {
-            super(null, null, null, null, null, null, null);
+            super(java.util.Collections.<String, String>emptyMap(),
+                    java.util.Collections.<String, String>emptyMap(),
+                    java.util.Collections.<String, String>emptyMap(),
+                    null, null, null, "", "", "");
         }
 
         @Override
@@ -127,6 +144,26 @@ public final class RequestContext {
         @Override
         public String getMethod() {
             return current().getMethod();
+        }
+
+        @Override
+        public String getRemoteAddress() {
+            return current().getRemoteAddress();
+        }
+
+        @Override
+        public void setRemoteAddress(String remoteAddress) {
+            current().setRemoteAddress(remoteAddress);
+        }
+
+        @Override
+        public String getProtocol() {
+            return current().getProtocol();
+        }
+
+        @Override
+        public void setProtocol(String protocol) {
+            current().setProtocol(protocol);
         }
 
         @Override

@@ -2,11 +2,13 @@ package dk.cintix.application.server.jdbc;
 
 import dk.cintix.application.server.TestSupport;
 import dk.cintix.application.server.modules.database.services.PooledDataSource;
+import java.lang.reflect.Field;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.logging.Handler;
 import java.util.logging.Level;
 import java.util.logging.LogRecord;
@@ -26,7 +28,44 @@ public class PooledDataSourceTest {
         closedHandle_rejectsFurtherUse();
         releaseConnection_acceptsHandleAndPhysical();
         poolExhaustion_reportsBorrowingThreadAndStack();
+        poolExhaustion_withoutLeakDetection_stillNamesBorrowingThread();
         leakDetection_warnsWithBorrowingStack();
+        idleEviction_actuallyEvictsIdleConnections();
+        lifetimeEviction_actuallyEvictsExpiredConnections();
+        releasedExpiredConnection_isClosedNotIdled();
+        invalidIdleConnection_isRemovedFromCreatedAtTracking();
+        legacyCredentialGettersAreRemoved();
+        getConnectionWithAlternateCredentials_rejected();
+    }
+
+    public void getConnectionWithAlternateCredentials_rejected() throws Exception {
+        // Arrange
+        MockJdbc.registerDriver();
+        MockJdbc.reset();
+        PooledDataSource dataSource = new PooledDataSource("jdbc:mock:creds", "u", "p", 1);
+
+        // Act
+        SQLException wrongUser = null;
+        try {
+            dataSource.getConnection("other", "p");
+        } catch (SQLException expected) {
+            wrongUser = expected;
+        }
+        SQLException wrongPassword = null;
+        try {
+            dataSource.getConnection("u", "wrong");
+        } catch (SQLException expected) {
+            wrongPassword = expected;
+        }
+        Connection matching = dataSource.getConnection("u", "p");
+
+        // Assert
+        TestSupport.assertTrue(wrongUser != null, "Alternate username must be rejected");
+        TestSupport.assertTrue(wrongPassword != null, "Alternate password must be rejected");
+        TestSupport.assertTrue(matching != null, "Matching credentials must be accepted");
+        TestSupport.assertEquals(1, dataSource.getActiveCount(), "Only the accepted borrow is active");
+        dataSource.releaseConnection(matching);
+        dataSource.shutdown();
     }
 
     public void tryWithResources_returnsConnectionToPool() throws Exception {
@@ -147,12 +186,14 @@ public class PooledDataSourceTest {
     }
 
     public void poolExhaustion_reportsBorrowingThreadAndStack() throws Exception {
-        // Arrange — a pool of one whose only connection is never returned
+        // Arrange — a pool of one whose only connection is never returned,
+        // with leak detection enabled so the borrow stack is captured
         MockJdbc.registerDriver();
         MockJdbc.reset();
         PooledDataSource dataSource = new PooledDataSource("jdbc:mock:leak-report", "u", "p", 1);
         dataSource.setMaxPoolSize(1);
         dataSource.setConnectionTimeoutMs(150);
+        dataSource.setLeakDetectionThresholdMs(60_000);
         Connection held = dataSource.getConnection();
 
         // Act — the next borrower times out
@@ -173,6 +214,32 @@ public class PooledDataSourceTest {
                 "Report must name the borrowing thread, got: " + message);
         TestSupport.assertTrue(message.contains("PooledDataSourceTest"),
                 "Report must name the borrowing line, got: " + message);
+        dataSource.shutdown();
+    }
+
+    public void poolExhaustion_withoutLeakDetection_stillNamesBorrowingThread() throws Exception {
+        // Arrange — default threshold: no stack walk on the hot borrow path
+        MockJdbc.registerDriver();
+        MockJdbc.reset();
+        PooledDataSource dataSource = new PooledDataSource("jdbc:mock:no-stack", "u", "p", 1);
+        dataSource.setMaxPoolSize(1);
+        dataSource.setConnectionTimeoutMs(150);
+        Connection held = dataSource.getConnection();
+
+        // Act — the next borrower times out
+        String message = null;
+        try {
+            dataSource.getConnection();
+        } catch (SQLException e) {
+            message = e.getMessage();
+        }
+
+        // Assert — thread and age are still reported, stack is explicitly absent
+        TestSupport.assertTrue(message != null, "Expected the second borrow to time out");
+        TestSupport.assertTrue(message.contains(Thread.currentThread().getName()),
+                "Report must name the borrowing thread, got: " + message);
+        TestSupport.assertTrue(message.contains("stack not captured"),
+                "Report should explain the stack was not captured, got: " + message);
         dataSource.shutdown();
     }
 
@@ -237,6 +304,125 @@ public class PooledDataSourceTest {
             }
         }
         return null;
+    }
+
+    public void idleEviction_actuallyEvictsIdleConnections() throws Exception {
+        // Arrange — a connection that becomes eligible for idle eviction immediately
+        MockJdbc.registerDriver();
+        MockJdbc.reset();
+        PooledDataSource dataSource = new PooledDataSource("jdbc:mock:idle-evict", "u", "p", 1);
+        dataSource.setMaxIdleTimeMs(1);
+        dataSource.setEvictionIntervalMs(1000);
+        try {
+            // Act — wait for the eviction sweep to close it
+            long deadline = System.currentTimeMillis() + 4000;
+            while (System.currentTimeMillis() < deadline
+                    && !MockJdbc.createdStates.get(0).closed) {
+                Thread.sleep(50);
+            }
+
+            // Assert
+            TestSupport.assertTrue(MockJdbc.createdStates.get(0).closed,
+                    "Idle connection past maxIdleTimeMs must be closed by the evictor");
+            TestSupport.assertEquals(0, dataSource.getIdleCount(),
+                    "Evicted connection must leave the idle pool");
+        } finally {
+            dataSource.shutdown();
+        }
+    }
+
+    public void lifetimeEviction_actuallyEvictsExpiredConnections() throws Exception {
+        // Arrange — max lifetime expires while idle time is still long
+        MockJdbc.registerDriver();
+        MockJdbc.reset();
+        PooledDataSource dataSource = new PooledDataSource("jdbc:mock:life-evict", "u", "p", 1);
+        dataSource.setMaxLifetimeMs(1);
+        dataSource.setMaxIdleTimeMs(600000);
+        dataSource.setEvictionIntervalMs(1000);
+        try {
+            // Act
+            long deadline = System.currentTimeMillis() + 4000;
+            while (System.currentTimeMillis() < deadline
+                    && !MockJdbc.createdStates.get(0).closed) {
+                Thread.sleep(50);
+            }
+
+            // Assert
+            TestSupport.assertTrue(MockJdbc.createdStates.get(0).closed,
+                    "Connection past maxLifetimeMs must be closed by the evictor");
+            TestSupport.assertEquals(0, dataSource.getIdleCount(),
+                    "Expired connection must leave the idle pool");
+        } finally {
+            dataSource.shutdown();
+        }
+    }
+
+    public void releasedExpiredConnection_isClosedNotIdled() throws Exception {
+        // Arrange — a borrowed connection whose max lifetime expires while in use
+        MockJdbc.registerDriver();
+        MockJdbc.reset();
+        PooledDataSource dataSource = new PooledDataSource("jdbc:mock:release-life", "u", "p", 1);
+        Connection handle = dataSource.getConnection();
+        dataSource.setMaxLifetimeMs(1);
+        Thread.sleep(5);
+
+        // Act
+        boolean released = dataSource.releaseConnection(handle);
+
+        // Assert — expired connections are closed instead of returned to the idle pool
+        TestSupport.assertTrue(released, "releaseConnection should report success");
+        TestSupport.assertTrue(MockJdbc.createdStates.get(0).closed,
+                "Expired connection must be closed on release");
+        TestSupport.assertEquals(0, dataSource.getIdleCount(),
+                "Expired connection must not re-enter the idle pool");
+        dataSource.shutdown();
+    }
+
+    public void invalidIdleConnection_isRemovedFromCreatedAtTracking() throws Exception {
+        // Arrange — two idle connections that fail validation on borrow
+        MockJdbc.registerDriver();
+        MockJdbc.reset();
+        PooledDataSource dataSource = new PooledDataSource("jdbc:mock:invalid-track", "u", "p", 2);
+        Connection conn1 = dataSource.getConnection();
+        Connection conn2 = dataSource.getConnection();
+        MockJdbc.createdStates.get(0).valid = false;
+        MockJdbc.createdStates.get(1).valid = false;
+        dataSource.releaseConnection(conn1);
+        dataSource.releaseConnection(conn2);
+
+        // Act — borrowing discards both and creates one fresh connection
+        Connection fresh = dataSource.getConnection();
+
+        // Assert — only the active fresh connection remains in createdAt
+        TestSupport.assertEquals(1, createdAtMap(dataSource).size(),
+                "Discarded idle connections must be removed from createdAt tracking");
+        dataSource.releaseConnection(fresh);
+        dataSource.shutdown();
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Map<Object, Object> createdAtMap(PooledDataSource dataSource) throws Exception {
+        Field field = PooledDataSource.class.getDeclaredField("createdAt");
+        field.setAccessible(true);
+        return (Map<Object, Object>) field.get(dataSource);
+    }
+
+    public void legacyCredentialGettersAreRemoved() {
+        // Arrange / Act / Assert — credentials must not be exposed through public getters
+        boolean hasUser = true;
+        boolean hasPassword = true;
+        try {
+            PooledDataSource.class.getMethod("getUser");
+        } catch (NoSuchMethodException expected) {
+            hasUser = false;
+        }
+        try {
+            PooledDataSource.class.getMethod("getPassword");
+        } catch (NoSuchMethodException expected) {
+            hasPassword = false;
+        }
+        TestSupport.assertFalse(hasUser, "getUser() must not exist on PooledDataSource");
+        TestSupport.assertFalse(hasPassword, "getPassword() must not exist on PooledDataSource");
     }
 
     public void getConnectionAndReleaseConnection_updatePoolState() throws Exception {

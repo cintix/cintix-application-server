@@ -5,7 +5,10 @@ import dk.cintix.application.server.modules.http.server.HttpModule;
 import dk.cintix.application.server.modules.http.server.endpoint.RestHttpRequest;
 import dk.cintix.application.server.modules.http.server.services.domain.models.Response;
 import dk.cintix.application.server.modules.ratelimit.RateLimitModule;
+import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.Iterator;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
@@ -54,7 +57,7 @@ public class RateLimitModuleService implements RateLimitModule {
     private volatile boolean enabled;
     private volatile int defaultRequests = 100;
     private volatile int defaultPerSeconds = 60;
-    private volatile String defaultKeyHeader = "X-Forwarded-For";
+    private volatile String defaultKeyHeader = null;
 
     // --- Internal state ---
     private final Map<String, Window> windows = new ConcurrentHashMap<>();
@@ -90,7 +93,11 @@ public class RateLimitModuleService implements RateLimitModule {
     public void setDefaultPerSeconds(int seconds) { this.defaultPerSeconds = Math.max(1, seconds); }
     public int getDefaultPerSeconds() { return defaultPerSeconds; }
 
-    /** Default header used to identify clients. */
+    /**
+     * Default header used to identify clients. When null or empty the socket
+     * remote address is used; untrusted request headers are never trusted
+     * unless explicitly configured.
+     */
     public void setDefaultKeyHeader(String header) { this.defaultKeyHeader = header; }
     public String getDefaultKeyHeader() { return defaultKeyHeader; }
 
@@ -158,7 +165,23 @@ public class RateLimitModuleService implements RateLimitModule {
         String clientKey = resolveClientKey(request, keyHeader);
         String windowKey = endpoint.getPath() + ":" + request.getMethod() + ":" + clientKey;
 
-        Window window = windows.computeIfAbsent(windowKey, k -> new Window());
+        Window window = windows.get(windowKey);
+        if (window == null) {
+            if (windows.size() >= MAX_WINDOWS) {
+                cleanupExpiredWindows();
+                if (windows.size() >= MAX_WINDOWS) {
+                    return new Response()
+                        .TooManyRequests()
+                        .ContentType("text/plain")
+                        .header("Retry-After", Long.toString(Math.max(1, perSeconds)))
+                        .data("Rate limit exceeded");
+                }
+            }
+            Window created = new Window();
+            created.windowMs = perSeconds * 1000L;
+            Window existing = windows.putIfAbsent(windowKey, created);
+            window = existing != null ? existing : created;
+        }
 
         synchronized (window) {
             long now = System.currentTimeMillis();
@@ -189,50 +212,57 @@ public class RateLimitModuleService implements RateLimitModule {
     }
 
     private static String resolveClientKey(RestHttpRequest request, String keyHeader) {
-        String value = request.getHeader(keyHeader);
-        if (value != null && !value.trim().isEmpty()) {
-            return value.trim();
+        if (keyHeader != null && !keyHeader.trim().isEmpty()) {
+            String value = request.getHeader(keyHeader);
+            if (value != null && !value.trim().isEmpty()) {
+                return value.trim();
+            }
+        }
+        String remoteAddress = request.getRemoteAddress();
+        if (remoteAddress != null && !remoteAddress.trim().isEmpty()) {
+            return remoteAddress.trim();
         }
         return "anonymous";
     }
 
     private void cleanupExpiredWindows() {
         try {
-            int sizeBefore = windows.size();
-            if (sizeBefore > MAX_WINDOWS) {
-                long threshold = System.currentTimeMillis() - TimeUnit.HOURS.toMillis(1);
-                Iterator<Map.Entry<String, Window>> it = windows.entrySet().iterator();
-                while (it.hasNext()) {
-                    Map.Entry<String, Window> entry = it.next();
-                    synchronized (entry.getValue()) {
-                        if (entry.getValue().startedAt < threshold) {
-                            it.remove();
-                        }
+            long now = System.currentTimeMillis();
+            Iterator<Map.Entry<String, Window>> it = windows.entrySet().iterator();
+            while (it.hasNext()) {
+                Map.Entry<String, Window> entry = it.next();
+                synchronized (entry.getValue()) {
+                    Window window = entry.getValue();
+                    long effectiveWindowMs = window.windowMs > 0
+                            ? window.windowMs : TimeUnit.MINUTES.toMillis(10);
+                    if (isWindowExpired(window.startedAt, effectiveWindowMs, now)) {
+                        it.remove();
                     }
                 }
-                if (windows.size() < sizeBefore) {
-                    logger.log(Level.INFO, "Aggressive rate-limit cleanup: {0} → {1} windows",
-                        new Object[]{sizeBefore, windows.size()});
+            }
+            if (windows.size() > MAX_WINDOWS) {
+                List<Map.Entry<String, Window>> entries = new ArrayList<>(windows.entrySet());
+                entries.sort(Comparator.comparingLong(entry -> entry.getValue().startedAt));
+                int toRemove = entries.size() - MAX_WINDOWS;
+                for (int i = 0; i < toRemove; i++) {
+                    Map.Entry<String, Window> entry = entries.get(i);
+                    windows.remove(entry.getKey(), entry.getValue());
                 }
-            } else {
-                Iterator<Map.Entry<String, Window>> it = windows.entrySet().iterator();
-                while (it.hasNext()) {
-                    Map.Entry<String, Window> entry = it.next();
-                    synchronized (entry.getValue()) {
-                        long age = System.currentTimeMillis() - entry.getValue().startedAt;
-                        if (age > TimeUnit.MINUTES.toMillis(10)) {
-                            it.remove();
-                        }
-                    }
-                }
+                logger.log(Level.INFO, "Aggressive rate-limit cleanup: {0} → {1} windows",
+                    new Object[]{entries.size(), windows.size()});
             }
         } catch (Exception e) {
             logger.log(Level.WARNING, "Rate-limit cleanup failed", e);
         }
     }
 
+    static boolean isWindowExpired(long startedAt, long windowMs, long now) {
+        return startedAt > 0 && windowMs > 0 && now - startedAt >= windowMs;
+    }
+
     private static class Window {
         volatile long startedAt;
         volatile int requests;
+        volatile long windowMs;
     }
 }

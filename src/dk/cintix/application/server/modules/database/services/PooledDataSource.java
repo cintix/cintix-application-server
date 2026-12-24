@@ -65,6 +65,11 @@ public class PooledDataSource implements javax.sql.DataSource {
     private final List<Connection> activeConnections = new ArrayList<>();
     /** Borrow diagnostics, keyed by identity. Guarded by {@code this}. */
     private final Map<Connection, BorrowRecord> borrowRecords = new IdentityHashMap<>();
+    /** Creation and idle timestamps, keyed by connection identity. Guarded by {@code this}. */
+    private final Map<Connection, Long> createdAt = new IdentityHashMap<>();
+    private final Map<Connection, Long> idleSince = new IdentityHashMap<>();
+    /** Connections being validated or created outside the lock. Guarded by {@code this}. */
+    private int pendingConnections = 0;
     private final ScheduledExecutorService evictionExecutor;
     private volatile ScheduledFuture<?> evictionTask;
     private volatile boolean closed;
@@ -119,6 +124,8 @@ public class PooledDataSource implements javax.sql.DataSource {
                 Connection conn = DriverManager.getConnection(url, user, password);
                 synchronized (this) {
                     idlePool.add(conn);
+                    createdAt.put(conn, System.currentTimeMillis());
+                    idleSince.put(conn, System.currentTimeMillis());
                 }
                 created++;
             }
@@ -191,9 +198,11 @@ public class PooledDataSource implements javax.sql.DataSource {
      *
      * <p>{@code 0} disables the warning (default). The pool's existing
      * eviction thread performs the check, so the warning appears at most one
-     * eviction interval after the threshold is crossed. Separately, when the
-     * pool is exhausted the {@link SQLException} always names the
-     * longest-held borrows and the stacks that borrowed them.</p>
+     * eviction interval after the threshold is crossed. Borrow stacks are
+     * captured only while this threshold is positive (they are the expensive
+     * part of the diagnostics); when the pool is exhausted the
+     * {@link SQLException} always names the longest-held borrows and, if leak
+     * detection is enabled, the stacks that borrowed them.</p>
      */
     public void setLeakDetectionThresholdMs(long thresholdMs) {
         this.leakDetectionThresholdMs = Math.max(0, thresholdMs);
@@ -211,12 +220,10 @@ public class PooledDataSource implements javax.sql.DataSource {
     public int getValidationTimeoutSec() { return validationTimeoutSec; }
     public long getEvictionIntervalMs() { return evictionIntervalMs; }
     public String getUrl() { return url; }
-    public String getUser() { return user; }
-    public String getPassword() { return password; }
 
     public int getSize() {
         synchronized (this) {
-            return idlePool.size() + activeConnections.size();
+            return idlePool.size() + activeConnections.size() + pendingConnections;
         }
     }
 
@@ -246,16 +253,27 @@ public class PooledDataSource implements javax.sql.DataSource {
         if (physical == null) {
             return false;
         }
+        boolean closeExpired = false;
         synchronized (this) {
             boolean removed = activeConnections.remove(physical);
             if (!removed) {
                 return false;
             }
             borrowRecords.remove(physical);
-            idlePool.add(physical);
+            long now = System.currentTimeMillis();
+            if (isLifetimeExpired(physical, now)) {
+                createdAt.remove(physical);
+                closeExpired = true;
+            } else {
+                idlePool.add(physical);
+                idleSince.put(physical, now);
+            }
             this.notifyAll();
-            return true;
         }
+        if (closeExpired) {
+            closeQuietly(physical);
+        }
+        return true;
     }
 
     @Override
@@ -265,58 +283,110 @@ public class PooledDataSource implements javax.sql.DataSource {
 
     @Override
     public Connection getConnection(String username, String password) throws SQLException {
+        if (!java.util.Objects.equals(username, user)
+                || !java.util.Objects.equals(password, this.password)) {
+            throw new SQLException("Pooled data source does not accept alternate credentials");
+        }
         long deadline = System.currentTimeMillis() + connectionTimeoutMs;
+        StackTraceElement[] borrowStack = leakDetectionThresholdMs > 0
+                ? Thread.currentThread().getStackTrace()
+                : null;
+        String borrowerThread = Thread.currentThread().getName();
 
-        synchronized (this) {
-            while (true) {
-                // Try to borrow a validated idle connection
-                while (!idlePool.isEmpty()) {
-                    Connection conn = idlePool.remove(idlePool.size() - 1);
-                    if (isConnectionValid(conn)) {
-                        activeConnections.add(conn);
-                        recordBorrow(conn);
-                        return PooledConnectionHandler.wrap(this, conn);
-                    }
-                    // Stale connection — discard and try the next one
-                    closeQuietly(conn);
+        while (true) {
+            Connection idle = null;
+            boolean create = false;
+            synchronized (this) {
+                if (closed) {
+                    throw new SQLException("Connection pool is shut down");
                 }
-
-                // Pool is empty — can we grow?
-                int currentTotal = idlePool.size() + activeConnections.size();
-                if (currentTotal < maxPoolSize) {
-                    try {
-                        Connection conn = DriverManager.getConnection(url, user, password);
-                        activeConnections.add(conn);
-                        recordBorrow(conn);
-                        logger.log(Level.FINE, "Pool grown to {0} connections", currentTotal + 1);
-                        return PooledConnectionHandler.wrap(this, conn);
-                    } catch (SQLException e) {
-                        logger.log(Level.WARNING, "Failed to create new connection for pool growth", e);
-                        // Fall through to wait logic
+                if (!idlePool.isEmpty()) {
+                    idle = idlePool.remove(idlePool.size() - 1);
+                    idleSince.remove(idle);
+                    pendingConnections++;
+                } else {
+                    int currentTotal = idlePool.size() + activeConnections.size() + pendingConnections;
+                    if (currentTotal < maxPoolSize) {
+                        pendingConnections++;
+                        create = true;
+                    } else {
+                        waitForConnectionLocked(deadline, System.currentTimeMillis());
+                        continue;
                     }
-                }
-
-                // Cannot grow — wait for a connection to be returned
-                long remaining = deadline - System.currentTimeMillis();
-                if (remaining <= 0) {
-                    StringBuilder message = new StringBuilder();
-                    message.append("Connection pool exhausted: active=").append(activeConnections.size())
-                            .append(", idle=").append(idlePool.size()).append(", max=").append(maxPoolSize)
-                            .append(" (waited ").append(connectionTimeoutMs).append("ms)");
-                    if (!borrowRecords.isEmpty()) {
-                        message.append(". Connections currently borrowed (oldest first):\n")
-                                .append(buildBorrowReport(System.currentTimeMillis()));
-                    }
-                    throw new SQLException(message.toString());
-                }
-
-                try {
-                    this.wait(remaining);
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    throw new SQLException("Interrupted while waiting for a connection");
                 }
             }
+
+            if (idle != null) {
+                boolean valid = isConnectionValid(idle);
+                synchronized (this) {
+                    pendingConnections--;
+                    if (valid && !closed && !isLifetimeExpired(idle, System.currentTimeMillis())) {
+                        activeConnections.add(idle);
+                        recordBorrow(idle, borrowerThread, borrowStack);
+                        return PooledConnectionHandler.wrap(this, idle);
+                    }
+                    createdAt.remove(idle);
+                    this.notifyAll();
+                }
+                closeQuietly(idle);
+                continue;
+            }
+
+            if (create) {
+                Connection created = null;
+                SQLException failure = null;
+                try {
+                    created = DriverManager.getConnection(url, user, password);
+                } catch (SQLException e) {
+                    failure = e;
+                    logger.log(Level.WARNING, "Failed to create new connection for pool growth", e);
+                }
+                synchronized (this) {
+                    pendingConnections--;
+                    if (created != null && !closed) {
+                        long now = System.currentTimeMillis();
+                        createdAt.put(created, now);
+                        activeConnections.add(created);
+                        recordBorrow(created, borrowerThread, borrowStack);
+                        this.notifyAll();
+                        return PooledConnectionHandler.wrap(this, created);
+                    }
+                    this.notifyAll();
+                }
+                if (created != null) {
+                    closeQuietly(created);
+                }
+                if (failure == null && closed) {
+                    throw new SQLException("Connection pool is shut down");
+                }
+                if (failure != null) {
+                    synchronized (this) {
+                        waitForConnectionLocked(deadline, System.currentTimeMillis());
+                    }
+                }
+            }
+        }
+    }
+
+    /** Must be called with {@code this} held. */
+    private void waitForConnectionLocked(long deadline, long now) throws SQLException {
+        long remaining = deadline - now;
+        if (remaining <= 0) {
+            StringBuilder message = new StringBuilder();
+            message.append("Connection pool exhausted: active=").append(activeConnections.size())
+                    .append(", idle=").append(idlePool.size()).append(", max=").append(maxPoolSize)
+                    .append(" (waited ").append(connectionTimeoutMs).append("ms)");
+            if (!borrowRecords.isEmpty()) {
+                message.append(". Connections currently borrowed (oldest first):\n")
+                        .append(buildBorrowReport(System.currentTimeMillis()));
+            }
+            throw new SQLException(message.toString());
+        }
+        try {
+            this.wait(remaining);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new SQLException("Interrupted while waiting for a connection");
         }
     }
 
@@ -324,17 +394,18 @@ public class PooledDataSource implements javax.sql.DataSource {
      * Records who borrowed a connection and when. Must be called with
      * {@code this} held.
      *
-     * <p>The stack is captured on every borrow, not only when leak detection is
-     * enabled, because the pool-exhaustion report is the one place the
-     * responsible line matters most — and that failure can happen with the
-     * threshold at its default. The cost is a few microseconds against the
-     * driver round-trip a borrow already performs.</p>
+     * <p>The stack is captured only when leak detection is enabled
+     * ({@code leakDetectionThresholdMs > 0}) so the common borrow path does not
+     * pay for a stack walk; otherwise {@code stack} is {@code null} and the
+     * report names the thread and borrow age only. When captured, the stack is
+     * taken before the pool lock so a borrow never serializes other threads
+     * behind the walk.</p>
      */
-    private void recordBorrow(Connection conn) {
+    private void recordBorrow(Connection conn, String threadName, StackTraceElement[] stack) {
         borrowRecords.put(conn, new BorrowRecord(
                 System.currentTimeMillis(),
-                Thread.currentThread().getName(),
-                Thread.currentThread().getStackTrace()));
+                threadName,
+                stack));
     }
 
     /**
@@ -394,7 +465,7 @@ public class PooledDataSource implements javax.sql.DataSource {
                 .append("ms ago by thread \"").append(record.threadName).append('"');
 
         if (record.stack == null) {
-            description.append(" (stack not captured; enable leakDetectionThresholdMs before borrowing)\n");
+            description.append(" (stack not captured; set leakDetectionThresholdMs before borrowing)\n");
             return description.toString();
         }
 
@@ -448,40 +519,31 @@ public class PooledDataSource implements javax.sql.DataSource {
     /**
      * Background eviction task — removes idle connections that have been
      * idle too long and connections that have exceeded their max lifetime.
-     * Keeps at least initialPoolSize connections in the pool.
      */
     private void evict() {
         try {
             checkLeaks();
+            long now = System.currentTimeMillis();
             List<Connection> toClose = new ArrayList<>();
             synchronized (this) {
-                int idleCount = idlePool.size();
-                int activeCount = activeConnections.size();
-                int total = idleCount + activeCount;
-
-                // Evict idle connections beyond initialPoolSize that exceed idle/lifetime limits
-                int keepAtLeast = Math.min(initialPoolSize, idleCount);
                 List<Connection> surviving = new ArrayList<>();
 
                 for (Connection conn : idlePool) {
-                    if (shouldEvict(conn)) {
+                    if (shouldEvict(conn, now)) {
                         toClose.add(conn);
+                        idleSince.remove(conn);
+                        createdAt.remove(conn);
                     } else {
                         surviving.add(conn);
                     }
-                }
-
-                // Preserve at least initialPoolSize idle connections
-                while (surviving.size() < keepAtLeast && !toClose.isEmpty()) {
-                    surviving.add(toClose.remove(toClose.size() - 1));
                 }
 
                 idlePool.clear();
                 idlePool.addAll(surviving);
 
                 if (!toClose.isEmpty()) {
-                    logger.log(Level.FINE, "Evicting {0} idle connections (idle={1}, active={2}, total={3})",
-                        new Object[]{toClose.size(), idlePool.size(), activeConnections.size(), total});
+                    logger.log(Level.FINE, "Evicting {0} idle connections (idle={1}, active={2})",
+                        new Object[]{toClose.size(), idlePool.size(), activeConnections.size()});
                 }
             }
 
@@ -498,16 +560,18 @@ public class PooledDataSource implements javax.sql.DataSource {
      * Decides whether an idle connection should be evicted based on
      * idle time or max lifetime.
      */
-    private boolean shouldEvict(Connection conn) {
-        // The DriverManager connections don't carry timestamps.
-        // We rely on isValid() as the primary health check.
-        // The eviction sweep simply trims the pool down to initialPoolSize
-        // once connections become idle. Connections that are unresponsive
-        // are caught by isConnectionValid() on borrow.
-        //
-        // This is a conservative approach: we close idle connections
-        // above initialPoolSize to prevent resource waste.
-        return true; // The caller decides how many to keep
+    private boolean shouldEvict(Connection conn, long now) {
+        if (isLifetimeExpired(conn, now)) {
+            return true;
+        }
+        Long idle = idleSince.get(conn);
+        return idle != null && now - idle >= maxIdleTimeMs;
+    }
+
+    /** Must be called with {@code this} held. */
+    private boolean isLifetimeExpired(Connection conn, long now) {
+        Long created = createdAt.get(conn);
+        return created != null && now - created >= maxLifetimeMs;
     }
 
     /**
@@ -537,6 +601,8 @@ public class PooledDataSource implements javax.sql.DataSource {
             idlePool.clear();
             activeConnections.clear();
             borrowRecords.clear();
+            createdAt.clear();
+            idleSince.clear();
             this.notifyAll();
         }
         logger.log(Level.INFO, "Connection pool shut down: {0}", url);

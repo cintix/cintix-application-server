@@ -5,6 +5,7 @@ import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
+import java.nio.charset.StandardCharsets;
 import java.net.URL;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -24,7 +25,7 @@ public class HTTPRestClient {
     private Map<String, String> headersMap = new LinkedHashMap<>();
     private Map<String, String> responseHeadersMap = new LinkedHashMap<>();
 
-    public Map<String, String> getResponseHeadersMap() {
+    public synchronized Map<String, String> getResponseHeadersMap() {
         return responseHeadersMap;
     }
 
@@ -40,11 +41,11 @@ public class HTTPRestClient {
         this.headersMap = headersMap;
     }
 
-    public int getReponseCode() {
+    public synchronized int getReponseCode() {
         return reponseCode;
     }
 
-    public void setReponseCode(int reponseCode) {
+    public synchronized void setReponseCode(int reponseCode) {
         this.reponseCode = reponseCode;
     }
 
@@ -96,7 +97,7 @@ public class HTTPRestClient {
         return connectionTimeOut;
     }
 
-    public String getLocation() {
+    public synchronized String getLocation() {
         return location;
     }
 
@@ -120,10 +121,11 @@ public class HTTPRestClient {
         return action("DELETE", path, null);
     }
 
-    public InputStream download(String path) {
+    public synchronized InputStream download(String path) {
+        HttpURLConnection urlConnection = null;
         try {
             URL remoteURL = new URL(host + path);
-            HttpURLConnection urlConnection = (HttpURLConnection) remoteURL.openConnection();
+            urlConnection = (HttpURLConnection) remoteURL.openConnection();
 
             urlConnection.setRequestMethod("GET");
             urlConnection.setUseCaches(false);
@@ -148,23 +150,32 @@ public class HTTPRestClient {
             InputStream isr;
 
             try {
-                if (urlConnection.getHeaderField("Content-Encoding") != null && urlConnection.getHeaderField("Content-Encoding").equals("gzip")) {
+                if ("gzip".equalsIgnoreCase(urlConnection.getHeaderField("Content-Encoding"))) {
                     isr = new GZIPInputStream(urlConnection.getInputStream());
                 } else {
                     isr = urlConnection.getInputStream();
                 }
             } catch (IOException ioException) {
-                if (urlConnection.getHeaderField("Content-Encoding") != null && urlConnection.getHeaderField("Content-Encoding").equals("gzip")) {
-                    isr = new GZIPInputStream(urlConnection.getErrorStream());
+                InputStream errorStream = urlConnection.getErrorStream();
+                if (errorStream == null) {
+                    isr = null;
+                } else if ("gzip".equalsIgnoreCase(urlConnection.getHeaderField("Content-Encoding"))) {
+                    isr = new GZIPInputStream(errorStream);
                 } else {
-                    isr = urlConnection.getErrorStream();
+                    isr = errorStream;
                 }
                 logger.log(Level.SEVERE, "download() threw an ioException", ioException);
             }
 
+            if (isr == null) {
+                urlConnection.disconnect();
+            }
             return isr;
 
         } catch (Exception e) {
+            if (urlConnection != null) {
+                urlConnection.disconnect();
+            }
             logger.log(Level.SEVERE, "download() threw an exception", e);
 
         }
@@ -172,11 +183,12 @@ public class HTTPRestClient {
 
     }
 
-    public String action(String method, String path, String data) {
+    public synchronized String action(String method, String path, String data) {
+        HttpURLConnection urlConnection = null;
         try {
             URL remoteURL = new URL(host + path);
-            HttpURLConnection urlConnection = (HttpURLConnection) remoteURL.openConnection();
-            HttpURLConnection.setFollowRedirects(true);
+            urlConnection = (HttpURLConnection) remoteURL.openConnection();
+            urlConnection.setInstanceFollowRedirects(true);
             urlConnection.setRequestMethod(method);
             urlConnection.setUseCaches(false);
             urlConnection.setDefaultUseCaches(false);
@@ -206,7 +218,7 @@ public class HTTPRestClient {
                 urlConnection.setDoOutput(true);
                 urlConnection.connect();
                 OutputStream outputStream = urlConnection.getOutputStream();
-                outputStream.write(data.getBytes());
+                outputStream.write(data.getBytes(StandardCharsets.UTF_8));
                 outputStream.flush();
             } else {
                 urlConnection.connect();
@@ -217,19 +229,18 @@ public class HTTPRestClient {
             InputStreamReader isr = null;
 
             try {
-                if (urlConnection.getHeaderField("Content-Encoding") != null && urlConnection.getHeaderField("Content-Encoding").equals("gzip")) {
-                    isr = new InputStreamReader(new GZIPInputStream(urlConnection.getInputStream()));
+                if ("gzip".equalsIgnoreCase(urlConnection.getHeaderField("Content-Encoding"))) {
+                    isr = new InputStreamReader(new GZIPInputStream(urlConnection.getInputStream()), StandardCharsets.UTF_8);
                 } else {
-                    isr = new InputStreamReader(urlConnection.getInputStream());
+                    isr = new InputStreamReader(urlConnection.getInputStream(), StandardCharsets.UTF_8);
                 }
             } catch (IOException ioException) {
-                if (urlConnection.getHeaderField("Content-Encoding") != null && urlConnection.getHeaderField("Content-Encoding").equals("gzip")) {
-                    isr = new InputStreamReader(new GZIPInputStream(urlConnection.getErrorStream()));
-                } else {
-                    try {
-                        isr = new InputStreamReader(urlConnection.getErrorStream());
-                    } catch (Exception e) {
-                        logger.log(Level.FINE, "Could not read error stream from connection", e);
+                InputStream errorStream = urlConnection.getErrorStream();
+                if (errorStream != null) {
+                    if ("gzip".equalsIgnoreCase(urlConnection.getHeaderField("Content-Encoding"))) {
+                        isr = new InputStreamReader(new GZIPInputStream(errorStream), StandardCharsets.UTF_8);
+                    } else {
+                        isr = new InputStreamReader(errorStream, StandardCharsets.UTF_8);
                     }
                 }
             }
@@ -259,13 +270,16 @@ public class HTTPRestClient {
             return sb.toString();
 
         } catch (Exception e) {
+            if (urlConnection != null) {
+                urlConnection.disconnect();
+            }
             logger.log(Level.SEVERE, "action() threw an exception", e);
 
         }
         return null;
     }
 
-    public int getHttpReponseCode() {
+    public synchronized int getHttpReponseCode() {
         return reponseCode;
     }
 

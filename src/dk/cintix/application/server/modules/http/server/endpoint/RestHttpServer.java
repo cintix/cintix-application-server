@@ -1,12 +1,6 @@
 package dk.cintix.application.server.modules.http.server.endpoint;
 
 import dk.cintix.application.server.infrastructure.Application;
-import dk.cintix.application.server.infrastructure.ReflectionUtil;
-import dk.cintix.application.server.infrastructure.annotations.Action;
-import dk.cintix.application.server.infrastructure.annotations.DELETE;
-import dk.cintix.application.server.infrastructure.annotations.POST;
-import dk.cintix.application.server.infrastructure.annotations.PUT;
-import dk.cintix.application.server.infrastructure.annotations.Timeout;
 import dk.cintix.application.server.infrastructure.annotations.OnBinary;
 import dk.cintix.application.server.infrastructure.annotations.OnClose;
 import dk.cintix.application.server.infrastructure.annotations.OnError;
@@ -26,14 +20,7 @@ import dk.cintix.application.server.modules.http.server.services.domain.models.R
 import dk.cintix.application.server.modules.http.server.services.domain.models.RestClient;
 import dk.cintix.application.server.modules.http.server.services.domain.models.RestEndpoint;
 import dk.cintix.html.engine.HTMLEngine;
-import dk.cintix.application.server.modules.mcp.McpDispatcher;
-import dk.cintix.application.server.modules.mcp.McpEndpoint;
-import dk.cintix.application.server.modules.mcp.McpRegistry;
-import dk.cintix.application.server.modules.openapi.OpenApiEndpoint;
-import dk.cintix.application.server.modules.openapi.OpenApiService;
-import java.io.File;
 import java.io.IOException;
-import java.io.InputStream;
 import java.lang.reflect.Method;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
@@ -44,17 +31,11 @@ import java.nio.channels.SelectionKey;
 import java.nio.channels.Selector;
 import java.nio.channels.ServerSocketChannel;
 import java.nio.channels.SocketChannel;
-import java.nio.file.Files;
-import java.util.Collections;
-import java.util.Comparator;
 import java.util.Iterator;
-import java.util.LinkedHashMap;
-import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
+import java.util.ServiceLoader;
 import java.util.Set;
-import java.util.TreeMap;
-import java.util.ArrayList;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -65,10 +46,6 @@ import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.logging.Level;
 import java.util.logging.Logger;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
-import java.util.zip.GZIPOutputStream;
-import java.io.ByteArrayOutputStream;
 
 /**
  *
@@ -77,8 +54,10 @@ import java.io.ByteArrayOutputStream;
 public abstract class RestHttpServer implements HttpModule {
 
     private static final Logger logger = Logger.getLogger(RestHttpServer.class.getName());
-    private final Map<String, Map<String, RestEndpoint>> pathMapping = new LinkedHashMap<>();
-    private volatile Map<String, Map<String, RestEndpoint>> frozenPathMapping;
+    private final EndpointRouter endpointRouter = new EndpointRouter();
+    private final HttpRequestParser requestParser = new HttpRequestParser();
+    private final StaticContentHandler staticContentHandler = new StaticContentHandler();
+    private final HealthCheckService healthService = new HealthCheckService();
     private final Map<String, RestClient> clientSessions = new ConcurrentHashMap<>();
     private final Map<String, Service> documentationEndpoint = new ConcurrentHashMap<>();
     private final List<HttpModule.RequestFilter> requestFilters = new CopyOnWriteArrayList<>();
@@ -94,11 +73,10 @@ public abstract class RestHttpServer implements HttpModule {
     private volatile boolean running = true;
     private volatile boolean shuttingDown;
     private volatile int drainTimeoutMs = 10_000;
-    private final List<HealthCheck> healthChecks = new ArrayList<>();
     private volatile String healthPath = "/health";
-    private final long startTime = System.currentTimeMillis();
     private volatile int defaultRequestTimeoutMs = 30_000;
     private volatile int idleReadTimeoutMs = 60_000;
+    private volatile long idleSweepIntervalMs = 30_000;
     private final ByteBuffer dataBuffer = ByteBuffer.allocate(2048);
 
     /**
@@ -114,9 +92,9 @@ public abstract class RestHttpServer implements HttpModule {
     private static final byte[] CONTINUE_INTERIM =
             "HTTP/1.1 100 Continue\r\n\r\n".getBytes(StandardCharsets.US_ASCII);
 
-    private String documentRoot = "web";
+    private volatile String documentRoot = "web";
     private ExecutorService workerPool;
-    private final ConcurrentLinkedQueue<SelectionKey> completionQueue = new ConcurrentLinkedQueue<>();
+    private final ConcurrentLinkedQueue<CompletedTask> completionQueue = new ConcurrentLinkedQueue<>();
     private int workerThreads = Math.max(4, Runtime.getRuntime().availableProcessors() * 2);
     private int maxQueueSize = 1000;
 
@@ -148,7 +126,7 @@ public abstract class RestHttpServer implements HttpModule {
      * when {@code GET /health} is requested — they bypass the worker pool.
      */
     public void addHealthCheck(HealthCheck check) {
-        healthChecks.add(check);
+        healthService.add(check);
     }
 
     /**
@@ -195,79 +173,7 @@ public abstract class RestHttpServer implements HttpModule {
      * Returns the frozen mapping if the server has started, otherwise the live mapping.
      */
     public Map<String, Map<String, RestEndpoint>> getRegisteredEndpoints() {
-        Map<String, Map<String, RestEndpoint>> source = frozenPathMapping != null ? frozenPathMapping : pathMapping;
-        Map<String, Map<String, RestEndpoint>> unmodifiable = new LinkedHashMap<>();
-        for (Map.Entry<String, Map<String, RestEndpoint>> entry : source.entrySet()) {
-            unmodifiable.put(entry.getKey(), Collections.unmodifiableMap(new LinkedHashMap<>(entry.getValue())));
-        }
-        return Collections.unmodifiableMap(unmodifiable);
-    }
-
-    /**
-     * Executes all registered health checks and returns a JSON status response.
-     * Runs inline on the event loop — must be fast.
-     */
-    private Response executeHealthCheck() {
-        boolean allUp = true;
-        long uptimeMs = System.currentTimeMillis() - startTime;
-        StringBuilder json = new StringBuilder(256);
-        json.append('{');
-
-        // Write status first
-        json.append("\"status\":\"");
-        json.append("PLACEHOLDER");  // will replace later
-        json.append('"');
-
-        for (HealthCheck check : healthChecks) {
-            json.append(',');
-            String result = check.check();
-            boolean up = "UP".equals(result);
-            if (!up) {
-                allUp = false;
-            }
-            json.append('"');
-            json.append(escapeJson(check.name()));
-            json.append("\":\"");
-            json.append(up ? "UP" : escapeJson(result));
-            json.append('"');
-        }
-
-        // Built-in: uptime is always reported
-        json.append(',');
-        json.append("\"uptime\":\"");
-        json.append(formatUptime(uptimeMs));
-        json.append('"');
-        json.append('}');
-
-        // Replace placeholder with actual status
-        String result = json.toString();
-        result = result.replaceFirst("\"status\":\"PLACEHOLDER\"",
-            "\"status\":\"" + (allUp ? "UP" : "DOWN") + "\"");
-
-        Response response = new Response()
-            .ContentType("application/json")
-            .data(result);
-        if (allUp) {
-            response.OK();
-        } else {
-            response.ServiceUnavailable();
-        }
-        return response;
-    }
-
-    private static String escapeJson(String s) {
-        return s.replace("\\", "\\\\").replace("\"", "\\\"");
-    }
-
-    private static String formatUptime(long ms) {
-        long days = ms / 86_400_000;
-        ms %= 86_400_000;
-        long hours = ms / 3_600_000;
-        ms %= 3_600_000;
-        long minutes = ms / 60_000;
-        if (days > 0) return days + "d " + hours + "h " + minutes + "m";
-        if (hours > 0) return hours + "h " + minutes + "m";
-        return minutes + "m";
+        return endpointRouter.getRegisteredEndpoints();
     }
 
     static {
@@ -276,9 +182,6 @@ public abstract class RestHttpServer implements HttpModule {
 
     @Override
     public String getDocumentRoot() {
-        while (documentRoot.trim().endsWith("/")) {
-            documentRoot = documentRoot.trim().substring(0, documentRoot.trim().length() - 1);
-        }
         return documentRoot;
     }
 
@@ -298,28 +201,29 @@ public abstract class RestHttpServer implements HttpModule {
 
     @Override
     public void setDocumentRoot(String documentRoot) {
-        this.documentRoot = documentRoot;
-        if (documentRoot != null && !documentRoot.isEmpty()) {
-            while (documentRoot.trim().endsWith("/")) {
-                documentRoot = documentRoot.trim().substring(0, documentRoot.trim().length() - 1);
+        if (documentRoot == null) {
+            this.documentRoot = null;
+        } else {
+            String normalized = documentRoot.trim();
+            while (normalized.endsWith("/")) {
+                normalized = normalized.substring(0, normalized.length() - 1);
             }
+            this.documentRoot = normalized;
         }
         Application.set("DOCUMENT_ROOT", getDocumentRoot());
     }
 
     public RestHttpServer() {
-        if (!pathMapping.containsKey("get")) {
-            pathMapping.put("get", new LinkedHashMap<>());
-        }
-        if (!pathMapping.containsKey("put")) {
-            pathMapping.put("put", new LinkedHashMap<>());
-        }
-        if (!pathMapping.containsKey("post")) {
-            pathMapping.put("post", new LinkedHashMap<>());
-        }
-        if (!pathMapping.containsKey("delete")) {
-            pathMapping.put("delete", new LinkedHashMap<>());
-        }
+        webSocketService.setDisconnectHandler(new WebSocketService.DisconnectHandler() {
+            @Override
+            public void disconnect(SelectionKey key) {
+                try {
+                    handleDisconnect(key);
+                } catch (Exception e) {
+                    logger.log(Level.WARNING, "Failed to disconnect WebSocket connection", e);
+                }
+            }
+        });
     }
 
     @Override
@@ -348,8 +252,9 @@ public abstract class RestHttpServer implements HttpModule {
 
     @Override
     public void addEndpoint(String path, Object endpoint) {
-        documentationEndpoint.put(path + "?jsd", JsonServiceDescriptionEngine.generateServiceDefination(path, null, endpoint));
-        registerEndpoint(pathMapping, path, endpoint);
+        List<Method> actionMethods = endpointRouter.register(path, endpoint);
+        documentationEndpoint.put(path + "?jsd",
+                JsonServiceDescriptionEngine.generateServiceDefination(path, null, endpoint, actionMethods));
     }
 
     @Override
@@ -380,18 +285,19 @@ public abstract class RestHttpServer implements HttpModule {
     }
 
     public void enableOpenApi(String specTitle, String specVersion, String securityScheme, Class<?>... schemaClasses) {
-        OpenApiService service = new OpenApiService(specTitle, specVersion, securityScheme,
-                getRegisteredEndpoints(), schemaClasses);
-        addEndpoint("/api", new OpenApiEndpoint(service));
+        Iterator<OpenApiInstaller> installers = ServiceLoader.load(OpenApiInstaller.class).iterator();
+        if (!installers.hasNext()) {
+            throw new IllegalStateException("No OpenApiInstaller implementation on the classpath");
+        }
+        installers.next().install(this, specTitle, specVersion, securityScheme, schemaClasses);
     }
 
     public void enableMcp(Object... toolHandlers) {
-        McpRegistry registry = new McpRegistry();
-        for (Object handler : toolHandlers) {
-            registry.register(handler);
+        Iterator<McpInstaller> installers = ServiceLoader.load(McpInstaller.class).iterator();
+        if (!installers.hasNext()) {
+            throw new IllegalStateException("No McpInstaller implementation on the classpath");
         }
-        registry.scanRegisteredEndpoints(getRegisteredEndpoints());
-        addEndpoint("/api", new McpEndpoint(new McpDispatcher(registry)));
+        installers.next().install(this, toolHandlers);
     }
 
     private void registerWebSocketEndpoint(WebSocketService service, String path, Object endpoint) {
@@ -480,15 +386,17 @@ public abstract class RestHttpServer implements HttpModule {
         );
 
         // Freeze routing table for thread-safe reads from worker threads
-        frozenPathMapping = freezePathMapping();
+        endpointRouter.freeze();
 
         long lastIdleSweep = System.currentTimeMillis();
         while (running) {
             processCompletedTasks();
+            webSocketService.processPendingKeepalive();
+            webSocketService.processPendingWrites();
 
             // Periodic idle connection sweep (every 30s)
             long now = System.currentTimeMillis();
-            if (now - lastIdleSweep > 30_000) {
+            if (now - lastIdleSweep > idleSweepIntervalMs) {
                 sweepIdleConnections();
                 lastIdleSweep = now;
             }
@@ -535,7 +443,9 @@ public abstract class RestHttpServer implements HttpModule {
             } finally {
                 selectedKeys.clear();
             }
-            noop();
+            if (amount == 0) {
+                noop();
+            }
         }
 
         // --- Graceful shutdown ---
@@ -568,6 +478,7 @@ public abstract class RestHttpServer implements HttpModule {
         long drainDeadline = System.currentTimeMillis() + drainTimeoutMs;
         while (clientSessions.size() > 0 && System.currentTimeMillis() < drainDeadline) {
             processCompletedTasks();
+            webSocketService.processPendingWrites();
             int amount = selector.select(100);
             if (amount > 0) {
                 Set<SelectionKey> selectedKeys = selector.selectedKeys();
@@ -636,18 +547,18 @@ public abstract class RestHttpServer implements HttpModule {
             if (!key.isValid() || !(key.channel() instanceof SocketChannel)) {
                 continue;
             }
-            // Read interest means the connection is waiting for data
-            if (!key.isReadable()) {
-                continue;
-            }
             try {
+                // Connections waiting for data have read interest registered
+                if ((key.interestOps() & SelectionKey.OP_READ) == 0) {
+                    continue;
+                }
                 InternalClientSession session = (InternalClientSession) key.attachment();
-                if (session == null || session.get("ws-mode") != null) {
+                if (session == null || session.isWebSocketMode()) {
                     continue; // Skip WebSocket connections
                 }
-                Object lastRead = session.get("last-read-time");
-                if (lastRead instanceof Long) {
-                    long idleMs = now - (Long) lastRead;
+                long lastRead = session.getLastReadTime();
+                if (lastRead > 0) {
+                    long idleMs = now - lastRead;
                     if (idleMs > idleReadTimeoutMs) {
                         logger.log(Level.FINE, "Closing idle connection: {0} (idle={1}ms)",
                             new Object[]{session.getSessionId(), idleMs});
@@ -691,7 +602,7 @@ public abstract class RestHttpServer implements HttpModule {
     private void handleDisconnect(SelectionKey key) throws Exception {
         InternalClientSession clientSession = readAttachment(key);
 
-        if (clientSession.get("ws-mode") != null) {
+        if (clientSession.isWebSocketMode()) {
             webSocketService.handleDisconnect(clientSession);
         }
 
@@ -712,11 +623,10 @@ public abstract class RestHttpServer implements HttpModule {
             return;
         }
         RestClient restClient = new RestClient(client);
-        key.attach(restClient.getSessionId());
 
         clientSessions.put(restClient.getSessionId(), restClient);
         InternalClientSession clientSession = new InternalClientSession(restClient.getSessionId());
-        clientSession.add("last-read-time", System.currentTimeMillis());
+        clientSession.setLastReadTime(System.currentTimeMillis());
 
         client.configureBlocking(false);
 
@@ -728,7 +638,7 @@ public abstract class RestHttpServer implements HttpModule {
         InternalClientSession clientSession = readAttachment(key);
 
         // WebSocket mode: write queued frames, keep connection open
-        if (clientSession.get("ws-mode") != null) {
+        if (clientSession.isWebSocketMode()) {
             SocketChannel client = (SocketChannel) key.channel();
             try {
                 webSocketService.handleWrite(clientSession, client);
@@ -744,18 +654,10 @@ public abstract class RestHttpServer implements HttpModule {
         ByteBuffer buffer = clientSession.getWriteBuffer();
 
         if (buffer == null) {
-            boolean keepAlive = clientSession.get("request-connection") != null
-                && "keep-alive".equalsIgnoreCase(clientSession.get("request-connection").toString());
-            if (keepAlive) {
+            if (!shuttingDown && shouldKeepAlive(clientSession, response)
+                    && response.getHeader("Connection") == null) {
                 response.header("Connection", "Keep-Alive");
             }
-
-            // Apply gzip compression if client accepts it and response is eligible
-            Object acceptEncoding = clientSession.get("request-accept-encoding");
-            if (acceptEncoding != null && acceptEncoding.toString().contains("gzip")) {
-                compressResponse(response);
-            }
-
             buffer = ByteBuffer.wrap(response.build());
             clientSession.setWriteBuffer(buffer);
         }
@@ -786,22 +688,34 @@ public abstract class RestHttpServer implements HttpModule {
         boolean keepAlive = !shuttingDown && shouldKeepAlive(clientSession, response);
         if (keepAlive && client.isOpen()) {
             InternalClientSession newSession = new InternalClientSession(clientSession.getSessionId());
-            newSession.add("last-read-time", System.currentTimeMillis());
+            newSession.setLastReadTime(System.currentTimeMillis());
             client.register(selector, SelectionKey.OP_READ, newSession);
         } else {
             handleDisconnect(key);
         }
     }
 
+    /**
+     * HTTP/1.1 connections are persistent by default unless either side sends
+     * {@code Connection: close}; HTTP/1.0 keep-alive must be requested explicitly.
+     */
     private boolean shouldKeepAlive(InternalClientSession clientSession, Response response) {
-        // Respect explicit Connection header in the response
-        // Default for HTTP/1.1 is keep-alive; we check the request headers via session
-        String connectionHeader = clientSession.get("request-connection") != null
-            ? clientSession.get("request-connection").toString() : null;
-        if ("keep-alive".equalsIgnoreCase(connectionHeader)) {
+        String responseConnection = response.getHeader("Connection");
+        if (responseConnection != null
+                && responseConnection.toLowerCase(java.util.Locale.ROOT).contains("close")) {
+            return false;
+        }
+        String requestConnection = clientSession.getRequestConnection();
+        String lowered = requestConnection == null
+                ? "" : requestConnection.toLowerCase(java.util.Locale.ROOT);
+        if (lowered.contains("close")) {
+            return false;
+        }
+        String protocol = clientSession.getRequestProtocol();
+        if (protocol == null || protocol.equalsIgnoreCase("HTTP/1.1")) {
             return true;
         }
-        return false;
+        return lowered.contains("keep-alive");
     }
 
     /**
@@ -841,7 +755,7 @@ public abstract class RestHttpServer implements HttpModule {
         RestClient restClient = clientSessions.get(clientSession.getSessionId());
 
         // WebSocket mode: read raw bytes and dispatch frames
-        if (clientSession.get("ws-mode") != null) {
+        if (clientSession.isWebSocketMode()) {
             dataBuffer.clear();
             int read;
             try {
@@ -884,6 +798,7 @@ public abstract class RestHttpServer implements HttpModule {
                             .data("Request exceeds " + maxRequestBytes + " bytes");
                     InternalClientSession tooLargeSession = new InternalClientSession(
                             clientSession.getSessionId(), tooLarge);
+                    tooLargeSession.setRequestConnection("close");
                     key.interestOps(SelectionKey.OP_WRITE);
                     key.attach(tooLargeSession);
                     return;
@@ -917,7 +832,7 @@ public abstract class RestHttpServer implements HttpModule {
             InternalClientSession errorSession = new InternalClientSession(
                     clientSession.getSessionId(), badRequest);
             // The remaining bytes on the connection are unframed; do not reuse it.
-            errorSession.add("request-connection", "close");
+            errorSession.setRequestConnection("close");
             key.interestOps(SelectionKey.OP_WRITE);
             key.attach(errorSession);
             return;
@@ -925,7 +840,7 @@ public abstract class RestHttpServer implements HttpModule {
 
         // Refresh the idle timer for every segment — a slow upload that is
         // still making progress must not be swept away as idle.
-        clientSession.add("last-read-time", System.currentTimeMillis());
+        clientSession.setLastReadTime(System.currentTimeMillis());
 
         if (!accumulated.isComplete()) {
             // A client that sent "Expect: 100-continue" is holding the body
@@ -943,11 +858,22 @@ public abstract class RestHttpServer implements HttpModule {
 
         if (data.length() > 0) {
             notifyEvent(data);
-            RestHttpRequest request = parseRequest(restClient, client, data);
+            RestHttpRequest request;
+            try {
+                request = parseRequest(restClient, data);
+            } catch (IllegalArgumentException malformed) {
+                Response badRequest = new Response().BadRequest().data("Malformed request");
+                InternalClientSession errorSession = new InternalClientSession(
+                        clientSession.getSessionId(), badRequest);
+                errorSession.setRequestConnection("close");
+                key.interestOps(SelectionKey.OP_WRITE);
+                key.attach(errorSession);
+                return;
+            }
 
             // Health check bypass — runs inline on event loop, no worker pool
             if (request.getMethod().equals("GET") && request.getContextPath().equals(healthPath)) {
-                Response healthResponse = executeHealthCheck();
+                Response healthResponse = healthService.execute();
                 healthResponse.header("Connection", "close");
                 InternalClientSession healthSession = new InternalClientSession(
                     clientSession.getSessionId(), healthResponse);
@@ -956,12 +882,15 @@ public abstract class RestHttpServer implements HttpModule {
                 return;
             }
 
-            // HTTP/1.1 requires Host header (RFC 7230 §5.4)
+            // HTTP/1.1 requires Host header (RFC 7230 §5.4); HTTP/1.0 does not
             String hostHeader = request.getHeader("Host");
-            if (hostHeader == null || hostHeader.trim().isEmpty()) {
+            if ("HTTP/1.1".equalsIgnoreCase(request.getProtocol())
+                    && (hostHeader == null || hostHeader.trim().isEmpty())) {
                 Response badRequest = new Response().BadRequest().data("HTTP/1.1 requires Host header");
                 InternalClientSession errorSession = new InternalClientSession(
                     clientSession.getSessionId(), badRequest);
+                errorSession.setRequestProtocol(request.getProtocol());
+                errorSession.setRequestConnection("close");
                 key.interestOps(SelectionKey.OP_WRITE);
                 key.attach(errorSession);
                 return;
@@ -969,14 +898,9 @@ public abstract class RestHttpServer implements HttpModule {
 
             // Store Connection header for keep-alive decision in handleWrite
             String connectionHeader = request.getHeader("Connection");
+            clientSession.setRequestProtocol(request.getProtocol());
             if (connectionHeader != null) {
-                clientSession.add("request-connection", connectionHeader);
-            }
-
-            // Store Accept-Encoding for optional gzip compression in handleWrite
-            String acceptEncoding = request.getHeader("Accept-Encoding");
-            if (acceptEncoding != null) {
-                clientSession.add("request-accept-encoding", acceptEncoding);
+                clientSession.setRequestConnection(connectionHeader);
             }
 
             // Check for WebSocket upgrade before normal routing
@@ -993,12 +917,10 @@ public abstract class RestHttpServer implements HttpModule {
             // Create a worker session and offload endpoint processing to the thread pool
             key.interestOps(0);
             InternalClientSession workerSession = new InternalClientSession(clientSession.getSessionId());
-            workerSession.add("request-start-time", System.currentTimeMillis());
+            workerSession.setRequestStartTime(System.currentTimeMillis());
+            workerSession.setRequestProtocol(request.getProtocol());
             if (connectionHeader != null) {
-                workerSession.add("request-connection", connectionHeader);
-            }
-            if (acceptEncoding != null) {
-                workerSession.add("request-accept-encoding", acceptEncoding);
+                workerSession.setRequestConnection(connectionHeader);
             }
             try {
                 workerPool.submit(new WorkerTask(key, workerSession, request));
@@ -1007,8 +929,9 @@ public abstract class RestHttpServer implements HttpModule {
                 Response overloadResponse = new Response().ServiceUnavailable();
                 InternalClientSession errorSession = new InternalClientSession(
                     clientSession.getSessionId(), overloadResponse);
+                errorSession.setRequestProtocol(request.getProtocol());
                 if (connectionHeader != null) {
-                    errorSession.add("request-connection", connectionHeader);
+                    errorSession.setRequestConnection(connectionHeader);
                 }
                 key.interestOps(SelectionKey.OP_WRITE);
                 key.attach(errorSession);
@@ -1019,30 +942,28 @@ public abstract class RestHttpServer implements HttpModule {
     }
 
     private void processCompletedTasks() {
-        SelectionKey completedKey;
-        while ((completedKey = completionQueue.poll()) != null) {
+        CompletedTask completed;
+        while ((completed = completionQueue.poll()) != null) {
+            SelectionKey completedKey = completed.key;
             if (!completedKey.isValid()) {
                 // Client disconnected before worker finished; discard
                 continue;
             }
-            InternalClientSession workerSession = (InternalClientSession) completedKey.attachment();
+            InternalClientSession workerSession = completed.session;
             Response response = workerSession.getResponse();
             if (response == null) {
                 // Safety: worker failed to set response
-                response = new Response().InternalServerError();
+                response = new Response().InternalServerError().ContentType("text/plain")
+                        .data("Internal server error");
             }
             InternalClientSession writeSession = new InternalClientSession(
                 workerSession.getSessionId(), response);
             // Preserve the connection header for keep-alive decision
-            Object connHeader = workerSession.get("request-connection");
+            String connHeader = workerSession.getRequestConnection();
             if (connHeader != null) {
-                writeSession.add("request-connection", connHeader);
+                writeSession.setRequestConnection(connHeader);
             }
-            // Preserve Accept-Encoding for gzip compression in handleWrite
-            Object acceptEncoding = workerSession.get("request-accept-encoding");
-            if (acceptEncoding != null) {
-                writeSession.add("request-accept-encoding", acceptEncoding);
-            }
+            writeSession.setRequestProtocol(workerSession.getRequestProtocol());
             try {
                 completedKey.attach(writeSession);
                 completedKey.interestOps(SelectionKey.OP_WRITE);
@@ -1053,6 +974,17 @@ public abstract class RestHttpServer implements HttpModule {
         }
     }
 
+    /** Worker-to-event-loop handoff: the selector thread mutates the key. */
+    private static final class CompletedTask {
+        final SelectionKey key;
+        final InternalClientSession session;
+
+        CompletedTask(SelectionKey key, InternalClientSession session) {
+            this.key = key;
+            this.session = session;
+        }
+    }
+
     private InternalClientSession readAttachment(SelectionKey key) throws Exception {
         if (key.attachment() != null) {
             return (InternalClientSession) key.attachment();
@@ -1060,84 +992,14 @@ public abstract class RestHttpServer implements HttpModule {
         throw new Exception("Unregistered client read (no session)");
     }
 
-    private RestHttpRequest parseRequest(RestClient restClient, SocketChannel client, String headerData) throws Exception {
-        final Map<String, String> headers = new LinkedHashMap<>();
-        final Map<String, String> queryStrings = new LinkedHashMap<>();
-        final Map<String, List<String>> queryStringValues = new LinkedHashMap<>();
-        final Map<String, String> postFields = new LinkedHashMap<>();
-        final Map<String, List<String>> postValues = new LinkedHashMap<>();
-        final InputStream inputStream = client.socket().getInputStream();
-
-        String contextPath = "";
-        String method = "GET";
-        String[] requestLines = headerData.split("\n");
-        String[] methodAndPath = requestLines[0].split(" ");
-        int linesProcessed = 0;
-        int indexOfFormdata = headerData.indexOf("\r\n\r\n");
-        String rawPost = "";
-        if (indexOfFormdata != -1 && headerData.length() >= indexOfFormdata + 4) {
-            rawPost = headerData.substring(indexOfFormdata + 4);
-        }
-
-        if (indexOfFormdata == -1) {
-            indexOfFormdata = headerData.indexOf("\n\n");
-            if (indexOfFormdata != -1 && headerData.length() >= indexOfFormdata + 2) {
-                rawPost = headerData.substring(indexOfFormdata + 2);
-            }
-        }
-
-        method = methodAndPath[0].toUpperCase();
-        for (int index = 1; index < methodAndPath.length - 1; index++) {
-            contextPath += methodAndPath[index] + " ";
-        }
-
-        contextPath = contextPath.trim();
-
-        if (!documentationEndpoint.containsKey(contextPath)) {
-            contextPath = HttpUtil.parseQueryStrings(contextPath, queryStrings, queryStringValues);
-            contextPath = contextPath.trim();
-        }
-
-        if (contextPath.endsWith("/")) {
-            contextPath = contextPath.substring(0, contextPath.length() - 1);
-        }
-
-        linesProcessed = HttpUtil.parseHeaderKeys(requestLines, headers, linesProcessed);
-        HttpUtil.parsePostFields(linesProcessed, requestLines, headers.get("CONTENT-TYPE"), postFields, postValues);
-        RestHttpRequest httpRequest = new RestHttpRequest(headers, queryStrings, postFields,
-                queryStringValues, postValues, inputStream, method, contextPath, rawPost);
-        requestEvent(restClient, httpRequest);
-        String subdomain = headers.get("HOST");
-        if (subdomain != null && subdomain.contains(".")) {
-            subdomain = subdomain.substring(0, subdomain.indexOf("."));
-            httpRequest.addHeader("SUBDOMAIN", subdomain);
-        }
-
-        return httpRequest;
+    private RestHttpRequest parseRequest(RestClient restClient, String headerData) {
+        return requestParser.parse(headerData, restClient,
+                documentationEndpoint::containsKey,
+                this::requestEvent);
     }
 
-    private boolean isRequestADocument(String context) {
-        File checkFile = new File(getDocumentRoot() + context);
-        if (!checkFile.exists() || !checkFile.isFile()) {
-            return false;
-        }
-        try {
-            // Canonicalise both sides: getAbsolutePath() leaves ".." in place
-            // and does not resolve symlinks, so "web/../secret" and a sibling
-            // directory named "website" both passed the old prefix test.
-            File jailedRoot = new File(getDocumentRoot()).getCanonicalFile();
-            File document = checkFile.getCanonicalFile();
-            String rootPath = jailedRoot.getPath();
-            String documentPath = document.getPath();
-            return documentPath.equals(rootPath)
-                    || documentPath.startsWith(rootPath + File.separator);
-        } catch (IOException e) {
-            logger.log(Level.WARNING, "Could not resolve document path for jail check: {0}", context);
-            return false;
-        }
-    }
-
-    private Response handleRequestMapping(Map<String, Map<String, RestEndpoint>> pathMapping, RestHttpRequest request) throws Exception {
+    private Response handleRequestMapping(RestHttpRequest request,
+            Map<String, RestEndpoint> requestMap, RestActionService restAction) throws Exception {
         String contextPath = request.getContextPath();
         if ((contextPath.trim().equals("") || contextPath.trim().equals("/")) && request.getQueryStrings().containsKey("jsd")) {
             API api = new API();
@@ -1152,22 +1014,16 @@ public abstract class RestHttpServer implements HttpModule {
             return new Response().OK().ContentType("application/json").model(documentationEndpoint.get(contextPath));
         }
 
-        // Locate endpoint first so we can pass EndpointInfo to request filters.
         // Endpoint matching has priority over static document serving.
-        Map<String, RestEndpoint> requestMap = pathMapping.get(request.getMethod().toLowerCase());
-        RestActionService restAction = locateEndpoint(requestMap, contextPath.trim());
-
-        // When contextPath is empty (request to "/"), also try matching against "/"
-        // because registerEndpoint stores the root endpoint with key "/" (base + "").
-        if (restAction == null && contextPath.equals("")) {
-            restAction = locateEndpoint(requestMap, "/");
+        if (requestMap == null) {
+            return new Response().MethodNotAllowed();
         }
 
         // Run request filters for ALL requests, even those without a matching endpoint.
         // This allows filters (e.g. rate limiting, auth, custom root-path handlers) to
         // intercept any request regardless of whether an @Action endpoint exists for it.
         HttpModule.EndpointInfo endpointInfo = restAction != null
-            ? new HttpModule.EndpointInfo(restAction.getEndpoint().getPath(), restAction.getEndpoint().getMethod(), restAction.getEndpoint().getObject())
+            ? new HttpModule.EndpointInfo(restAction.getEndpoint().getPath(), restAction.getEndpoint().getResolvedMethod(), restAction.getEndpoint().getObject())
             : null;
         for (HttpModule.RequestFilter filter : requestFilters) {
             Response filterResponse = filter.filter(request, endpointInfo);
@@ -1181,175 +1037,7 @@ public abstract class RestHttpServer implements HttpModule {
         }
 
         // No endpoint matched and no filter intercepted — fall through to static document serving
-        if (contextPath.equals("")) {
-            contextPath = "/index.htm";
-            if (!isRequestADocument(contextPath)) {
-                contextPath = "/index.html";
-            }
-        }
-
-        if (isRequestADocument(contextPath) && Application.get("DOCUMENT_ROOT") != null) {
-            File documentFile = new File(getDocumentRoot() + contextPath);
-            if (contextPath.toLowerCase().endsWith(".htm") || contextPath.toLowerCase().endsWith(".html")) {
-                Map<String, String> properties = new TreeMap<>();
-                properties.putAll(request.getPostParams());
-                properties.putAll(request.getQueryStrings());
-
-                Map<String, Object> resources = new TreeMap<>();
-                resources.put(RestHttpRequest.class.getName(), request);
-
-                String contentData = HTMLEngine.process(documentFile, properties, resources);
-                return new Response().OK().ContentType("text/html").data(contentData);
-            }
-
-            String fileExt = contextPath.substring(contextPath.lastIndexOf(".") + 1);
-            String contextType = MimeTypes.ContentType(fileExt);
-
-            byte[] fileContent = Files.readAllBytes(documentFile.toPath());
-            return new Response().OK().ContentType(contextType).Content(fileContent);
-        }
-
-        return new Response().NotFound();
-    }
-
-    private RestActionService locateEndpoint(Map<String, RestEndpoint> mapping, String contextPath) throws Exception {
-        if (mapping.containsKey(contextPath)) {
-            return new RestActionService(mapping.get(contextPath), new LinkedList<>());
-        }
-
-        List<String> regexMApping = new LinkedList<>();
-        regexMApping.addAll(mapping.keySet());
-
-        Collections.sort(regexMApping, Comparator.comparing(String::length));
-        Collections.reverse(regexMApping);
-
-        for (String pattern : regexMApping) {
-
-            if (!pattern.startsWith("^")) {
-                continue;
-            }
-
-            Pattern regex = Pattern.compile(pattern);
-            Matcher matcher = regex.matcher(contextPath);
-            boolean found = false;
-            List<String> arguments = new LinkedList<>();
-
-            while (matcher.find()) {
-                found = true;
-                for (int index = 2; index < matcher.groupCount() + 1; index++) {
-                    arguments.add(matcher.group(index));
-                }
-            }
-            if (found) {
-                return new RestActionService(mapping.get(pattern), arguments);
-            }
-        }
-        return null;
-    }
-
-    private void registerEndpoint(Map<String, Map<String, RestEndpoint>> pathMapping, String path, Object endpoint) {
-        String base = path;
-        Method[] methods = endpoint.getClass().getDeclaredMethods();
-
-        for (Method method : methods) {
-            Method readFrom = ReflectionUtil.getBestDescribedMethod(method, endpoint);
-            String httpMethod = "get";
-
-            if (readFrom.isAnnotationPresent(POST.class)) {
-                httpMethod = "post";
-            }
-            if (readFrom.isAnnotationPresent(PUT.class)) {
-                httpMethod = "put";
-            }
-            if (readFrom.isAnnotationPresent(DELETE.class)) {
-                httpMethod = "delete";
-            }
-
-            Map<String, RestEndpoint> httpMethodMap = pathMapping.get(httpMethod);
-
-            if (readFrom.isAnnotationPresent(Action.class)) {
-                Action action = readFrom.getAnnotation(Action.class);
-                String actionPath = action.path();
-
-                if (!actionPath.startsWith("/")) {
-                    actionPath = "/" + action.path();
-                }
-
-                if (action.path().equals("/")) {
-                    actionPath = "";
-                }
-
-                String urlPattern = HttpUtil.complieRegexFromPath(base + actionPath);
-                httpMethodMap.put(urlPattern, new RestEndpoint(base + actionPath, method, endpoint));
-                httpMethodMap.put(base + actionPath, new RestEndpoint(base + actionPath, method, endpoint));
-                pathMapping.put(httpMethod, httpMethodMap);
-
-            }
-        }
-
-    }
-
-    /**
-     * Compresses the response body with gzip if eligible.
-     * Adds Content-Encoding: gzip and updates Content-Length.
-     */
-    private static void compressResponse(Response response) {
-        if (!shouldCompress(response)) {
-            return;
-        }
-        try {
-            byte[] original = response.getContent();
-            if (original.length < 1024) {
-                return;  // Don't compress small responses
-            }
-            ByteArrayOutputStream bos = new ByteArrayOutputStream();
-            GZIPOutputStream gzip = new GZIPOutputStream(bos);
-            gzip.write(original);
-            gzip.finish();
-            gzip.close();
-            byte[] compressed = bos.toByteArray();
-            response.Content(compressed);
-            response.header("Content-Encoding", "gzip");
-        } catch (Exception e) {
-            logger.log(Level.FINE, "Gzip compression failed, sending uncompressed", e);
-        }
-    }
-
-    /**
-     * Returns true if the response content type is compressible.
-     */
-    private static boolean shouldCompress(Response response) {
-        // Don't compress chunked responses (would need streaming gzip)
-        if (response.isChunked()) {
-            return false;
-        }
-        String ct = response.getContentType();
-        if (ct == null) {
-            return false;
-        }
-        ct = ct.toLowerCase();
-        // Compress text, JSON, XML, JavaScript, CSS, HTML, SVG, and font formats
-        return ct.contains("text/")
-            || ct.contains("/json")
-            || ct.contains("+xml")
-            || ct.contains("/xml")
-            || ct.contains("javascript")
-            || ct.contains("/css")
-            || ct.contains("/html")
-            || ct.contains("/svg")
-            || ct.contains("application/x-www-form-urlencoded");
-    }
-
-    /**
-     * Creates an immutable deep copy of the path mapping for thread-safe reads
-     * from worker threads. Must be called after all endpoints are registered.
-     */
-    private Map<String, Map<String, RestEndpoint>> freezePathMapping() {
-        Map<String, Map<String, RestEndpoint>> frozen = new LinkedHashMap<>();
-        for (Map.Entry<String, Map<String, RestEndpoint>> entry : pathMapping.entrySet()) {
-            frozen.put(entry.getKey(), Collections.unmodifiableMap(new LinkedHashMap<>(entry.getValue())));
-        }
-        return Collections.unmodifiableMap(frozen);
+        return staticContentHandler.serve(contextPath, request, getDocumentRoot());
     }
 
     private class WorkerTask implements Runnable {
@@ -1366,38 +1054,48 @@ public abstract class RestHttpServer implements HttpModule {
         @Override
         public void run() {
             Response response;
-
-            // Check request timeout before processing
-            Object startTimeObj = clientSession.get("request-start-time");
-            long startTime = (startTimeObj instanceof Long) ? (Long) startTimeObj : System.currentTimeMillis();
-            long elapsed = System.currentTimeMillis() - startTime;
-            int effectiveTimeout = resolveTimeout(request);
-
-            if (effectiveTimeout > 0 && elapsed > effectiveTimeout) {
-                logger.log(Level.FINE, "Request timeout: {0} {1} (elapsed={2}ms, timeout={3}ms)",
-                    new Object[]{request.getMethod(), request.getContextPath(), elapsed, effectiveTimeout});
-                response = new Response().RequestTimeout().ContentType("text/plain").data("Request Timeout");
-                clientSession.setResponse(response);
-                key.attach(clientSession);
-                completionQueue.add(key);
-                selector.wakeup();
-                return;
+            EndpointRouter.RoutingSnapshot snapshot = endpointRouter.currentSnapshot();
+            long startTime = clientSession.getRequestStartTime();
+            if (startTime <= 0) {
+                startTime = System.currentTimeMillis();
             }
+            long elapsed = System.currentTimeMillis() - startTime;
 
             try {
-                response = handleRequestMapping(frozenPathMapping, request);
+                String methodKey = request.getMethod().toLowerCase(java.util.Locale.ROOT);
+                Map<String, RestEndpoint> requestMap = snapshot.mapping.get(methodKey);
+                RestActionService restAction = endpointRouter.route(snapshot, methodKey, requestMap, request);
+                int effectiveTimeout = resolveTimeout(restAction);
+                if (effectiveTimeout > 0 && elapsed > effectiveTimeout) {
+                    logger.log(Level.FINE, "Request timeout: {0} {1} (elapsed={2}ms, timeout={3}ms)",
+                        new Object[]{request.getMethod(), request.getContextPath(), elapsed, effectiveTimeout});
+                    response = new Response().RequestTimeout().ContentType("text/plain").data("Request Timeout");
+                    clientSession.setResponse(response);
+                    completionQueue.add(new CompletedTask(key, clientSession));
+                    selector.wakeup();
+                    return;
+                }
+                response = handleRequestMapping(request, requestMap, restAction);
+                if (effectiveTimeout > 0 && System.currentTimeMillis() - startTime > effectiveTimeout) {
+                    logger.log(Level.FINE, "Request timed out during processing: {0} {1} (timeout={2}ms)",
+                        new Object[]{request.getMethod(), request.getContextPath(), effectiveTimeout});
+                    response = new Response().RequestTimeout().ContentType("text/plain").data("Request Timeout");
+                }
             } catch (Exception e) {
                 logger.log(Level.SEVERE, "Worker task failed for " + request.getMethod() + " " + request.getContextPath(), e);
                 try {
-                    response = new Response().InternalServerError().data(e.toString());
+                    response = new Response().InternalServerError().ContentType("text/plain")
+                            .data("Internal server error");
                 } catch (Exception inner) {
                     logger.log(Level.WARNING, "Failed to build 500 error response", inner);
                     response = new Response().InternalServerError();
                 }
             }
+            if (ResponseCompressor.acceptsGzip(request)) {
+                ResponseCompressor.compress(response);
+            }
             clientSession.setResponse(response);
-            key.attach(clientSession);
-            completionQueue.add(key);
+            completionQueue.add(new CompletedTask(key, clientSession));
             selector.wakeup();
         }
 
@@ -1407,39 +1105,11 @@ public abstract class RestHttpServer implements HttpModule {
          * then falls back to the global {@code defaultRequestTimeoutMs}.
          * Returns 0 if no timeout should be applied.
          */
-        private int resolveTimeout(RestHttpRequest request) {
-            // Try to look up the endpoint to check for @Timeout annotation
-            Map<String, RestEndpoint> methodMap = frozenPathMapping.get(request.getMethod().toLowerCase());
-            if (methodMap != null) {
-                // Exact match
-                RestEndpoint endpoint = methodMap.get(request.getContextPath());
-                if (endpoint != null) {
-                    Timeout timeout = endpoint.getMethod().getAnnotation(Timeout.class);
-                    if (timeout == null) {
-                        timeout = endpoint.getObject().getClass().getAnnotation(Timeout.class);
-                    }
-                    if (timeout != null) {
-                        return timeout.ms();
-                    }
-                }
-                // Try regex patterns for parameterized routes
-                if (endpoint == null) {
-                    for (Map.Entry<String, RestEndpoint> entry : methodMap.entrySet()) {
-                        if (entry.getKey().startsWith("^")) {
-                            Pattern p = Pattern.compile(entry.getKey());
-                            if (p.matcher(request.getContextPath()).matches()) {
-                                RestEndpoint ep = entry.getValue();
-                                Timeout timeout = ep.getMethod().getAnnotation(Timeout.class);
-                                if (timeout == null) {
-                                    timeout = ep.getObject().getClass().getAnnotation(Timeout.class);
-                                }
-                                if (timeout != null) {
-                                    return timeout.ms();
-                                }
-                                break;
-                            }
-                        }
-                    }
+        private int resolveTimeout(RestActionService restAction) {
+            if (restAction != null) {
+                Integer timeoutMs = restAction.getEndpoint().getTimeoutMs();
+                if (timeoutMs != null) {
+                    return timeoutMs;
                 }
             }
             return defaultRequestTimeoutMs;

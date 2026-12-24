@@ -3,6 +3,7 @@ package dk.cintix.application.server.rest.http;
 import dk.cintix.application.server.TestSupport;
 import dk.cintix.application.server.infrastructure.annotations.Action;
 import dk.cintix.application.server.infrastructure.annotations.GET;
+import dk.cintix.application.server.infrastructure.annotations.Timeout;
 import dk.cintix.application.server.modules.http.server.endpoint.RestHttpServer;
 import dk.cintix.application.server.modules.http.server.services.domain.models.Response;
 import java.io.InputStream;
@@ -19,6 +20,9 @@ public class RestHttpServerWorkerPoolTest {
         concurrentRequests_doNotBlockEachOther();
         workerException_returns500();
         queueFull_returns503();
+        timeoutDuringProcessing_returns408();
+        inheritedClassLevelTimeout_isApplied();
+        malformedRoutePattern_returns500();
     }
 
     // --- Test Endpoints ---
@@ -42,6 +46,33 @@ public class RestHttpServerWorkerPoolTest {
         public Response error() {
             throw new RuntimeException("Intentional worker error");
         }
+
+        @GET
+        @Action(path = "/timed")
+        @Timeout(ms = 50)
+        public Response timed() throws Exception {
+            Thread.sleep(200);
+            return new Response().OK().ContentType("text/plain").data("timed");
+        }
+
+        @GET
+        @Action(path = "/bad(/{id}")
+        public Response badRoute() {
+            return new Response().OK().ContentType("text/plain").data("bad");
+        }
+    }
+
+    @Timeout(ms = 50)
+    public static class BaseTimedEndpoint {
+        @GET
+        @Action(path = "/inherited-timed")
+        public Response timed() throws Exception {
+            Thread.sleep(200);
+            return new Response().OK().ContentType("text/plain").data("timed");
+        }
+    }
+
+    public static class ChildTimedEndpoint extends BaseTimedEndpoint {
     }
 
     // --- Server Helpers ---
@@ -195,6 +226,15 @@ public class RestHttpServerWorkerPoolTest {
             TestSupport.assertTrue(response.contains("500 Internal Server Error"),
                 "Exception in worker should return 500, got: " +
                     response.substring(0, Math.min(response.length(), 100)));
+            TestSupport.assertTrue(response.contains("Internal server error"),
+                "500 body should be the fixed error message, got: " +
+                    response.substring(0, Math.min(response.length(), 200)));
+            TestSupport.assertFalse(response.contains("Intentional worker error"),
+                "500 body must not leak the endpoint exception message: " +
+                    response.substring(0, Math.min(response.length(), 200)));
+            TestSupport.assertFalse(response.contains("InvocationTargetException"),
+                "500 body must not leak the reflection wrapper: " +
+                    response.substring(0, Math.min(response.length(), 200)));
 
             // Cleanup
             server.setRunning(false);
@@ -271,6 +311,89 @@ public class RestHttpServerWorkerPoolTest {
 
         } catch (Exception e) {
             throw new RuntimeException("queueFull_returns503 failed", e);
+        }
+    }
+
+    public void timeoutDuringProcessing_returns408() {
+        // Arrange
+        try {
+            RestHttpServer server = createServer();
+            Thread serverThread = startServer(server);
+            int port = server.getPort();
+
+            // Act — handler runs longer than its @Timeout deadline
+            String response = sendRequest(port,
+                "GET /timed HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+
+            // Assert
+            TestSupport.assertTrue(response.contains("408 Request Timeout"),
+                "Late handler result should be replaced with 408, got: " +
+                    response.substring(0, Math.min(response.length(), 200)));
+            TestSupport.assertFalse(response.contains("timed"),
+                "Timed-out handler body must not be returned: " +
+                    response.substring(0, Math.min(response.length(), 200)));
+
+            // Cleanup
+            server.setRunning(false);
+            serverThread.join(2000);
+
+        } catch (Exception e) {
+            throw new RuntimeException("timeoutDuringProcessing_returns408 failed", e);
+        }
+    }
+
+    public void inheritedClassLevelTimeout_isApplied() {
+        // Arrange
+        try {
+            RestHttpServer server = new RestHttpServer() {};
+            server.addEndpoint("", new ChildTimedEndpoint());
+            server.bind(new InetSocketAddress(0));
+            Thread serverThread = startServer(server);
+            int port = server.getPort();
+
+            // Act — type-level @Timeout declared on a superclass
+            String response = sendRequest(port,
+                "GET /inherited-timed HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+
+            // Assert
+            TestSupport.assertTrue(response.contains("408 Request Timeout"),
+                "Inherited class-level @Timeout should yield 408, got: " +
+                    response.substring(0, Math.min(response.length(), 200)));
+
+            // Cleanup
+            server.setRunning(false);
+            serverThread.join(2000);
+
+        } catch (Exception e) {
+            throw new RuntimeException("inheritedClassLevelTimeout_isApplied failed", e);
+        }
+    }
+
+    public void malformedRoutePattern_returns500() {
+        // Arrange
+        try {
+            RestHttpServer server = createServer();
+            Thread serverThread = startServer(server);
+            int port = server.getPort();
+
+            // Act — regex route compilation fails at request time
+            String response = sendRequest(port,
+                "GET /bad(/x HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+
+            // Assert — worker error boundary turns it into a fixed 500
+            TestSupport.assertTrue(response.contains("500 Internal Server Error"),
+                "Malformed route regex should yield 500, got: " +
+                    response.substring(0, Math.min(response.length(), 200)));
+            TestSupport.assertTrue(response.contains("Internal server error"),
+                "500 body should be the fixed error message, got: " +
+                    response.substring(0, Math.min(response.length(), 200)));
+
+            // Cleanup
+            server.setRunning(false);
+            serverThread.join(2000);
+
+        } catch (Exception e) {
+            throw new RuntimeException("malformedRoutePattern_returns500 failed", e);
         }
     }
 }

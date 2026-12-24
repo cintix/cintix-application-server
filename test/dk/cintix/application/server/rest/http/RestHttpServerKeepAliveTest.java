@@ -9,13 +9,16 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.net.Socket;
+import java.net.SocketTimeoutException;
 
 public class RestHttpServerKeepAliveTest {
 
     public void runAll() {
         keepAlive_twoRequestsOnSameConnection_bothSucceed();
         keepAlive_multipleRequests_reuseConnection();
+        http11Default_isPersistentWithoutConnectionHeader();
         connectionClose_closesAfterResponse();
+        responseConnectionClose_closesAfterResponse();
     }
 
     public static class TestEndpoint {
@@ -29,6 +32,12 @@ public class RestHttpServerKeepAliveTest {
         @Action(path = "/count")
         public Response count() {
             return new Response().OK().ContentType("text/plain").data("Count: " + counter);
+        }
+
+        @GET
+        @Action(path = "/bye")
+        public Response bye() {
+            return new Response().OK().ContentType("text/plain").header("Connection", "close").data("Goodbye");
         }
 
         static int counter = 0;
@@ -51,8 +60,6 @@ public class RestHttpServerKeepAliveTest {
         });
         serverThread.setDaemon(true);
         serverThread.start();
-        // Give the server time to start
-        try { Thread.sleep(100); } catch (InterruptedException e) {}
         return serverThread;
     }
 
@@ -178,32 +185,20 @@ public class RestHttpServerKeepAliveTest {
             int port = server.getPort();
 
             Socket socket = new Socket("127.0.0.1", port);
+            socket.setSoTimeout(5000);
             OutputStream out = socket.getOutputStream();
             InputStream in = socket.getInputStream();
 
-            // Act — send request WITHOUConnection: keep-alive
-            String request = "GET /hello HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+            // Act — client explicitly asks for close
+            String request = "GET /hello HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
             out.write(request.getBytes());
             out.flush();
             String response = readResponse(in);
 
-            // Assert — response should have Connection: Closed (default)
+            // Assert — response is 200 and the server closes the connection
             TestSupport.assertTrue(response.contains("200 OK"), "Response should be 200 OK");
             TestSupport.assertTrue(response.contains("Hello World"), "Response should contain body");
-
-            // Try to read more — connection should be closed by server
-            boolean closed = false;
-            try {
-                // Small delay for server to close
-                Thread.sleep(200);
-                int read = in.read();
-                if (read == -1) {
-                    closed = true;
-                }
-            } catch (Exception e) {
-                closed = true;
-            }
-            TestSupport.assertTrue(closed, "Connection should be closed when keep-alive not requested");
+            TestSupport.assertTrue(connectionClosedByPeer(in), "Connection should be closed when client sent Connection: close");
 
             socket.close();
             server.setRunning(false);
@@ -211,6 +206,83 @@ public class RestHttpServerKeepAliveTest {
 
         } catch (Exception e) {
             throw new RuntimeException("connectionClose_closesAfterResponse failed", e);
+        }
+    }
+
+    public void http11Default_isPersistentWithoutConnectionHeader() {
+        // Arrange
+        try {
+            RestHttpServer server = createServer();
+            Thread serverThread = startServer(server);
+            int port = server.getPort();
+
+            Socket socket = new Socket("127.0.0.1", port);
+            socket.setSoTimeout(5000);
+            OutputStream out = socket.getOutputStream();
+            InputStream in = socket.getInputStream();
+
+            // Act — two HTTP/1.1 requests without any Connection header
+            String request = "GET /hello HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+            out.write(request.getBytes());
+            out.flush();
+            String response1 = readResponse(in);
+            out.write(request.getBytes());
+            out.flush();
+            String response2 = readResponse(in);
+
+            // Assert — both complete on the same connection
+            TestSupport.assertTrue(response1.contains("200 OK"), "First response should be 200 OK");
+            TestSupport.assertTrue(response2.contains("200 OK"), "Second response should be 200 OK");
+            TestSupport.assertFalse(connectionClosedByPeer(in), "HTTP/1.1 must stay open by default");
+
+            socket.close();
+            server.setRunning(false);
+            serverThread.join(2000);
+
+        } catch (Exception e) {
+            throw new RuntimeException("http11Default_isPersistentWithoutConnectionHeader failed", e);
+        }
+    }
+
+    public void responseConnectionClose_closesAfterResponse() {
+        // Arrange
+        try {
+            RestHttpServer server = createServer();
+            Thread serverThread = startServer(server);
+            int port = server.getPort();
+
+            Socket socket = new Socket("127.0.0.1", port);
+            socket.setSoTimeout(5000);
+            OutputStream out = socket.getOutputStream();
+            InputStream in = socket.getInputStream();
+
+            // Act — handler asks the response to close the connection
+            String request = "GET /bye HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+            out.write(request.getBytes());
+            out.flush();
+            String response = readResponse(in);
+
+            // Assert
+            TestSupport.assertTrue(response.contains("200 OK"), "Response should be 200 OK");
+            TestSupport.assertTrue(response.toLowerCase().contains("connection: close"), "Caller header must be preserved");
+            TestSupport.assertTrue(connectionClosedByPeer(in), "Response Connection: close must close the connection");
+
+            socket.close();
+            server.setRunning(false);
+            serverThread.join(2000);
+
+        } catch (Exception e) {
+            throw new RuntimeException("responseConnectionClose_closesAfterResponse failed", e);
+        }
+    }
+
+    private static boolean connectionClosedByPeer(InputStream in) {
+        try {
+            return in.read() == -1;
+        } catch (SocketTimeoutException e) {
+            return false;
+        } catch (Exception e) {
+            return true;
         }
     }
 }

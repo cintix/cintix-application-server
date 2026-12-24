@@ -13,14 +13,29 @@ public class GraphQLRegistry {
 
     public void register(Object service) {
         Class<?> clazz = service.getClass();
-        for (Method method : clazz.getDeclaredMethods()) {
-            if (method.isAnnotationPresent(Query.class)) {
-                queries.put(method.getAnnotation(Query.class).value(), method);
-                services.put(method, service);
-            }
-            if (method.isAnnotationPresent(Mutation.class)) {
-                mutations.put(method.getAnnotation(Mutation.class).value(), method);
-                services.put(method, service);
+        for (Class<?> current = clazz; current != null && current != Object.class; current = current.getSuperclass()) {
+            for (Method method : current.getDeclaredMethods()) {
+                if (method.isSynthetic() || method.isBridge()) {
+                    continue;
+                }
+                boolean isQuery = method.isAnnotationPresent(Query.class);
+                boolean isMutation = method.isAnnotationPresent(Mutation.class);
+                if (!isQuery && !isMutation) {
+                    continue;
+                }
+                try {
+                    method.setAccessible(true);
+                } catch (RuntimeException ignored) {
+                    continue;
+                }
+                if (isQuery) {
+                    queries.put(method.getAnnotation(Query.class).value(), method);
+                    services.put(method, service);
+                }
+                if (isMutation) {
+                    mutations.put(method.getAnnotation(Mutation.class).value(), method);
+                    services.put(method, service);
+                }
             }
         }
     }

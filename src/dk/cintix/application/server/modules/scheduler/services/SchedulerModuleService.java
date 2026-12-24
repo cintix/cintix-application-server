@@ -39,12 +39,17 @@ public class SchedulerModuleService implements SchedulerModule {
 
     @Override
     public void registerJob(Object job) {
-        Method[] methods = job.getClass().getDeclaredMethods();
-        for (int i = 0; i < methods.length; i++) {
-            Method method = methods[i];
-            if (method.isAnnotationPresent(Scheduled.class)) {
-                Scheduled scheduled = method.getAnnotation(Scheduled.class);
-                schedule(method, job, scheduled);
+        for (Class<?> current = job.getClass(); current != null && current != Object.class; current = current.getSuperclass()) {
+            Method[] methods = current.getDeclaredMethods();
+            for (int i = 0; i < methods.length; i++) {
+                Method method = methods[i];
+                if (method.isSynthetic() || method.isBridge()) {
+                    continue;
+                }
+                if (method.isAnnotationPresent(Scheduled.class)) {
+                    Scheduled scheduled = method.getAnnotation(Scheduled.class);
+                    schedule(method, job, scheduled);
+                }
             }
         }
     }

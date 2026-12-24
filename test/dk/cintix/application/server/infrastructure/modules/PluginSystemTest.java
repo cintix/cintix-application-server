@@ -6,13 +6,11 @@ import dk.cintix.application.server.modules.graphql.GraphQLModule;
 import dk.cintix.application.server.modules.http.server.endpoint.RestHttpRequest;
 import dk.cintix.application.server.modules.http.server.endpoint.RestHttpServer;
 import dk.cintix.application.server.modules.http.server.services.domain.models.Response;
-import dk.cintix.application.server.modules.http.server.services.domain.models.RestEndpoint;
 import dk.cintix.application.server.modules.ratelimit.RateLimitModule;
 import dk.cintix.application.server.modules.ratelimit.services.RateLimitModuleService;
 import dk.cintix.application.server.modules.scheduler.SchedulerModule;
 import dk.cintix.application.server.modules.scheduler.services.SchedulerModuleService;
-import java.lang.reflect.Field;
-import java.lang.reflect.Method;
+import dk.cintix.application.server.rest.http.RestHttpServerDispatch;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
@@ -23,7 +21,11 @@ public class PluginSystemTest {
     public void runAll() throws Exception {
         serviceLoaderDiscoversPlugins();
         rateLimitPluginCanShortCircuitRequests();
+        rateLimitIgnoresSpoofedForwardedForByDefault();
+        rateLimitExplicitKeyHeaderIsHonored();
+        failingPluginRegistrationIsIsolated();
         schedulerPluginRegistersAndRunsTasks();
+        schedulerPluginRunsInheritedScheduledMethod();
     }
 
     public void serviceLoaderDiscoversPlugins() {
@@ -45,11 +47,137 @@ public class PluginSystemTest {
         RestHttpRequest firstRequest = request("/plugin-test/limited", "127.0.0.1");
         RestHttpRequest secondRequest = request("/plugin-test/limited", "127.0.0.1");
 
-        Response firstResponse = handle(server, firstRequest);
-        Response secondResponse = handle(server, secondRequest);
+        Response firstResponse = RestHttpServerDispatch.handle(server, firstRequest);
+        Response secondResponse = RestHttpServerDispatch.handle(server, secondRequest);
 
-        TestSupport.assertEquals("ok", bodyFromResponse(firstResponse), "First request should pass through");
+        TestSupport.assertEquals("ok", RestHttpServerDispatch.bodyFromResponse(firstResponse), "First request should pass through");
         TestSupport.assertTrue(new String(secondResponse.build()).startsWith("HTTP/1.1 429"), "Second request should be rate limited");
+    }
+
+    public void rateLimitIgnoresSpoofedForwardedForByDefault() throws Exception {
+        // Arrange — same socket address, different spoofed X-Forwarded-For values
+        RestHttpServer server = new RestHttpServer() {};
+        ModuleRegistry.initialize(server, new RateLimitModuleService());
+        server.addEndpoint("/plugin-test", new LimitedEndpoint());
+
+        // Act
+        Response first = RestHttpServerDispatch.handle(server, request("/plugin-test/limited", "10.0.0.1", "1.1.1.1"));
+        Response second = RestHttpServerDispatch.handle(server, request("/plugin-test/limited", "10.0.0.1", "2.2.2.2"));
+
+        // Assert — the spoofed header must not create a fresh bucket per request
+        TestSupport.assertEquals("ok", RestHttpServerDispatch.bodyFromResponse(first), "First request should pass through");
+        TestSupport.assertTrue(new String(second.build()).startsWith("HTTP/1.1 429"),
+                "Spoofed X-Forwarded-For must not bypass the rate limit");
+
+        // Act — a genuinely different socket address gets its own bucket
+        Response otherAddress = RestHttpServerDispatch.handle(server, request("/plugin-test/limited", "10.0.0.2", "1.1.1.1"));
+
+        // Assert
+        TestSupport.assertEquals("ok", RestHttpServerDispatch.bodyFromResponse(otherAddress),
+                "Different remote address should not share the window");
+    }
+
+    public void rateLimitExplicitKeyHeaderIsHonored() throws Exception {
+        // Arrange — endpoint opts in to keying by an explicit header
+        RestHttpServer server = new RestHttpServer() {};
+        ModuleRegistry.initialize(server, new RateLimitModuleService());
+        server.addEndpoint("/plugin-keyed", new KeyedEndpoint());
+
+        // Act — two distinct keys pass; the first key is then limited
+        Response keyA1 = RestHttpServerDispatch.handle(server, keyedRequest("key-a"));
+        Response keyB1 = RestHttpServerDispatch.handle(server, keyedRequest("key-b"));
+        Response keyA2 = RestHttpServerDispatch.handle(server, keyedRequest("key-a"));
+
+        // Assert
+        TestSupport.assertEquals("ok", RestHttpServerDispatch.bodyFromResponse(keyA1), "First key-a request should pass");
+        TestSupport.assertEquals("ok", RestHttpServerDispatch.bodyFromResponse(keyB1), "First key-b request should pass");
+        TestSupport.assertTrue(new String(keyA2.build()).startsWith("HTTP/1.1 429"),
+                "Second key-a request should be limited");
+    }
+
+    public void failingPluginRegistrationIsIsolated() {
+        // Arrange — a plugin that throws during register, followed by a healthy one
+        RestHttpServer server = new RestHttpServer() {};
+        Plugin throwing = new Plugin() {
+            @Override
+            public String getName() {
+                return "throws";
+            }
+
+            @Override
+            public void register(PluginContext context) {
+                throw new IllegalStateException("plugin boom");
+            }
+        };
+        Plugin healthy = new Plugin() {
+            @Override
+            public String getName() {
+                return "healthy";
+            }
+
+            @Override
+            public void register(PluginContext context) {
+                context.registerModule(MarkerModule.class, new MarkerModule() {});
+            }
+        };
+
+        // Act
+        PluginContext context = ModuleRegistry.initialize(server, throwing, healthy);
+
+        // Assert — the healthy plugin still registered
+        TestSupport.assertTrue(context.getModule(MarkerModule.class) != null,
+                "A failing plugin must not block healthy plugin registration");
+    }
+
+    public interface MarkerModule {
+    }
+
+    public void schedulerPluginRunsInheritedScheduledMethod() throws Exception {
+        // Arrange — @Scheduled method declared in a superclass
+        RestHttpServer server = new RestHttpServer() {};
+        SchedulerModuleService schedulerPlugin = new SchedulerModuleService();
+        PluginContext context = ModuleRegistry.initialize(server, schedulerPlugin);
+        SchedulerModule scheduler = context.getModule(SchedulerModule.class);
+        final CountDownLatch latch = new CountDownLatch(1);
+        ChildScheduledJob job = new ChildScheduledJob(latch);
+
+        try {
+            // Act
+            scheduler.registerJob(job);
+
+            // Assert
+            TestSupport.assertTrue(latch.await(2500, TimeUnit.MILLISECONDS),
+                    "Inherited @Scheduled method should be registered and run");
+        } finally {
+            scheduler.shutdown();
+        }
+    }
+
+    public static class BaseScheduledJob {
+        private final CountDownLatch latch;
+
+        BaseScheduledJob(CountDownLatch latch) {
+            this.latch = latch;
+        }
+
+        @SchedulerModule.Scheduled(fixedRateSeconds = 1)
+        public void tick() {
+            latch.countDown();
+        }
+    }
+
+    public static class ChildScheduledJob extends BaseScheduledJob {
+        ChildScheduledJob(CountDownLatch latch) {
+            super(latch);
+        }
+    }
+
+    public static class KeyedEndpoint {
+        @Action(path = "/keyed", consume = "*/*")
+        @RateLimitModule.RateLimit(requests = 1, perSeconds = 60, keyHeader = "X-Api-Key")
+        public Response keyed() {
+            return new Response().OK().ContentType("text/plain").data("ok");
+        }
     }
 
     public void schedulerPluginRegistersAndRunsTasks() throws Exception {
@@ -79,24 +207,19 @@ public class PluginSystemTest {
         return new RestHttpRequest(headers, new LinkedHashMap<String, String>(), new LinkedHashMap<String, String>(), null, "GET", path, "");
     }
 
-    @SuppressWarnings("unchecked")
-    private Response handle(RestHttpServer server, RestHttpRequest request) throws Exception {
-        Field pathMappingField = RestHttpServer.class.getDeclaredField("pathMapping");
-        pathMappingField.setAccessible(true);
-        Map<String, Map<String, RestEndpoint>> pathMapping = (Map<String, Map<String, RestEndpoint>>) pathMappingField.get(server);
-
-        Method handleRequestMapping = RestHttpServer.class.getDeclaredMethod("handleRequestMapping", Map.class, RestHttpRequest.class);
-        handleRequestMapping.setAccessible(true);
-        return (Response) handleRequestMapping.invoke(server, pathMapping, request);
+    private RestHttpRequest request(String path, String remoteAddress, String forwardedFor) {
+        RestHttpRequest request = request(path, forwardedFor);
+        request.setRemoteAddress(remoteAddress);
+        return request;
     }
 
-    private String bodyFromResponse(Response response) {
-        String raw = new String(response.build());
-        int split = raw.indexOf("\r\n\r\n");
-        if (split == -1) {
-            return "";
-        }
-        return raw.substring(split + 4);
+    private RestHttpRequest keyedRequest(String apiKey) {
+        Map<String, String> headers = new LinkedHashMap<>();
+        headers.put("X-Api-Key", apiKey);
+        RestHttpRequest request = new RestHttpRequest(headers, new LinkedHashMap<String, String>(),
+                new LinkedHashMap<String, String>(), null, "GET", "/plugin-keyed/keyed", "");
+        request.setRemoteAddress("10.0.0.1");
+        return request;
     }
 
     public static class LimitedEndpoint {

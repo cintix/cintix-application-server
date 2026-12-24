@@ -17,13 +17,22 @@ public final class WebSocketFrame {
 
     private WebSocketFrame() {}
 
+    public static final int OP_CONTINUATION = 0x0;
     public static final int OP_TEXT = 0x1;
     public static final int OP_BINARY = 0x2;
     public static final int OP_CLOSE = 0x8;
     public static final int OP_PING = 0x9;
     public static final int OP_PONG = 0xA;
 
+    public static final int MAX_PAYLOAD_BYTES = 5 * 1024 * 1024;
+
     public static final String MAGIC_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+    public static class ProtocolException extends RuntimeException {
+        public ProtocolException(String message) {
+            super(message);
+        }
+    }
 
     public static String computeAcceptKey(String clientKey) {
         try {
@@ -46,6 +55,14 @@ public final class WebSocketFrame {
      * Extract complete frames from the buffer. Partial frame data remains in the buffer.
      */
     public static List<Frame> parseFrames(ByteBuffer buffer) {
+        return parseFrames(buffer, false);
+    }
+
+    /**
+     * Extract complete frames, optionally rejecting unmasked frames (RFC 6455
+     * requires every client-to-server frame to be masked).
+     */
+    public static List<Frame> parseFrames(ByteBuffer buffer, boolean requireMask) {
         List<Frame> frames = new ArrayList<>();
         buffer.flip();
 
@@ -55,9 +72,25 @@ public final class WebSocketFrame {
             byte second = buffer.get();
 
             boolean fin = (first & 0x80) != 0;
+            int rsv = first & 0x70;
             int opcode = first & 0x0F;
             boolean masked = (second & 0x80) != 0;
             long payloadLength = second & 0x7F;
+
+            if (rsv != 0) {
+                throw new ProtocolException("Reserved bits must be zero");
+            }
+            if (!isValidOpcode(opcode)) {
+                throw new ProtocolException("Unknown opcode " + opcode);
+            }
+            if (requireMask && !masked) {
+                throw new ProtocolException("Client frames must be masked");
+            }
+
+            boolean control = (opcode & 0x08) != 0;
+            if (control && (!fin || payloadLength > 125)) {
+                throw new ProtocolException("Control frames must be final and at most 125 bytes");
+            }
 
             if (payloadLength == 126) {
                 if (buffer.remaining() < 2) {
@@ -71,6 +104,12 @@ public final class WebSocketFrame {
                     break;
                 }
                 payloadLength = buffer.getLong();
+                if (payloadLength < 0) {
+                    throw new ProtocolException("Invalid 64-bit payload length");
+                }
+            }
+            if (payloadLength > MAX_PAYLOAD_BYTES) {
+                throw new ProtocolException("Frame payload too large: " + payloadLength);
             }
 
             byte[] maskKey = null;
@@ -107,6 +146,20 @@ public final class WebSocketFrame {
 
         buffer.compact();
         return frames;
+    }
+
+    private static boolean isValidOpcode(int opcode) {
+        switch (opcode) {
+            case OP_CONTINUATION:
+            case OP_TEXT:
+            case OP_BINARY:
+            case OP_CLOSE:
+            case OP_PING:
+            case OP_PONG:
+                return true;
+            default:
+                return false;
+        }
     }
 
     public static byte[] encodeText(String payload) {

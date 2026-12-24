@@ -13,6 +13,7 @@ public class Parser {
     private final int maxSelections;
     private int pos = 0;
     private int selectionCount = 0;
+    private int valueDepth = 0;
 
     public Parser(String text) {
         this(text, DEFAULT_MAX_DEPTH, DEFAULT_MAX_SELECTIONS);
@@ -125,15 +126,22 @@ public class Parser {
     }
 
     private ObjectValue parseObjectValue() {
-        expect(TokenType.LBRACE, "Expected { at start of object");
-        ObjectValue obj = new ObjectValue();
-        while (!match(TokenType.RBRACE) && current().getType() != TokenType.EOF) {
-            Token keyTok = expect(TokenType.NAME, "Expected field name in object");
-            expect(TokenType.COLON, "Expected : after field name");
-            Value val = parseValue();
-            obj.getFields().put(keyTok.getText(), val);
-            match(TokenType.COMMA);
+        if (++valueDepth > maxDepth) {
+            throw new GraphQLException("Query exceeds maximum depth of " + maxDepth);
         }
-        return obj;
+        try {
+            expect(TokenType.LBRACE, "Expected { at start of object");
+            ObjectValue obj = new ObjectValue();
+            while (!match(TokenType.RBRACE) && current().getType() != TokenType.EOF) {
+                Token keyTok = expect(TokenType.NAME, "Expected field name in object");
+                expect(TokenType.COLON, "Expected : after field name");
+                Value val = parseValue();
+                obj.getFields().put(keyTok.getText(), val);
+                match(TokenType.COMMA);
+            }
+            return obj;
+        } finally {
+            valueDepth--;
+        }
     }
 }

@@ -1,5 +1,6 @@
 package dk.cintix.application.server.modules.http.server.endpoint;
 
+import java.util.Locale;
 import java.util.Map;
 import java.util.TreeMap;
 
@@ -109,8 +110,9 @@ public class MimeTypes {
         if (ext == null) {
             return "application/octet-stream";
         }
-        if (_LOCAL_MAP.containsKey(ext.toLowerCase())) {
-            return _LOCAL_MAP.get(ext.toLowerCase());
+        String normalized = ext.toLowerCase(Locale.ROOT);
+        if (_LOCAL_MAP.containsKey(normalized)) {
+            return _LOCAL_MAP.get(normalized);
         }
         return "application/octet-stream";
     }

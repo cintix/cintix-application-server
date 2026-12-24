@@ -1,6 +1,5 @@
 package dk.cintix.application.server.infrastructure;
 
-import java.lang.reflect.Array;
 import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
@@ -12,47 +11,55 @@ import java.util.List;
  */
 public class Cache<K, T> {
 
+    private static final long MAX_CLEANUP_INTERVAL_MS = 1000L;
+
     private final long timeToLive;
     private final int maxItems;
     private final LinkedHashMap<K, CacheObject> cacheMap;
+    private long lastCleanupAt;
 
     public Cache(int maxItems) {
         timeToLive = -1;
-        this.maxItems = maxItems;
-        cacheMap = new LinkedHashMap<>(maxItems);
+        this.maxItems = normalizeMaxItems(maxItems);
+        cacheMap = new LinkedHashMap<>(this.maxItems);
     }
 
     public Cache(long timeToLive) {
-        if (timeToLive != -1) {
-            this.timeToLive = timeToLive;
-        } else {
-            this.timeToLive = -1;
-        }
+        this.timeToLive = timeToLive;
         maxItems = 10000;
         cacheMap = new LinkedHashMap<>(maxItems);
     }
 
     public Cache(long timeToLive, int maxItems) {
-        if (timeToLive != -1) {
-            this.timeToLive = timeToLive;
-        } else {
-            this.timeToLive = -1;
-        }
+        this.timeToLive = timeToLive;
+        this.maxItems = normalizeMaxItems(maxItems);
+        cacheMap = new LinkedHashMap<>(this.maxItems);
+    }
 
-        this.maxItems = maxItems;
-        cacheMap = new LinkedHashMap<>(maxItems);
+    private static int normalizeMaxItems(int maxItems) {
+        return maxItems < 1 ? 1 : maxItems;
     }
 
     /**
-     * gets all items in the map
+     * gets all valid items in the map
      *
      * @return
      */
     public List<T> getAll() {
         synchronized (cacheMap) {
+            long now = System.currentTimeMillis();
             List<T> list = new ArrayList<>();
-            for (CacheObject instance : cacheMap.values()) {
-                list.add(instance.getObjecT());
+            Iterator<CacheObject> iterator = cacheMap.values().iterator();
+            while (iterator.hasNext()) {
+                CacheObject instance = iterator.next();
+                if (isExpired(instance, now)) {
+                    iterator.remove();
+                } else {
+                    list.add(instance.getObjecT());
+                }
+            }
+            if (timeToLive != -1) {
+                lastCleanupAt = now;
             }
             return list;
         }
@@ -64,13 +71,17 @@ public class Cache<K, T> {
      * @param key
      * @param value
      */
-    @SuppressWarnings("unchecked")
     public void put(K key, T value, CacheType type) {
         synchronized (cacheMap) {
-            if (cacheMap.size() == maxItems) {
-                K[] keys = (K[]) Array.newInstance(key.getClass(), maxItems);
-                cacheMap.keySet().toArray(keys);
-                cacheMap.remove(keys[0]);
+            if (!cacheMap.containsKey(key)) {
+                while (cacheMap.size() >= maxItems) {
+                    Iterator<K> iterator = cacheMap.keySet().iterator();
+                    if (!iterator.hasNext()) {
+                        break;
+                    }
+                    iterator.next();
+                    iterator.remove();
+                }
             }
             cacheMap.put(key, new CacheObject(value, type));
         }
@@ -83,19 +94,18 @@ public class Cache<K, T> {
      * @param key
      * @return Generic value
      */
-    @SuppressWarnings("unchecked")
     public T get(K key) {
-        cleanup();
         CacheObject c;
+        long now = System.currentTimeMillis();
         synchronized (cacheMap) {
-            c = (CacheObject) cacheMap.get(key);
+            c = cacheMap.get(key);
+            if (c != null && isExpired(c, now)) {
+                cacheMap.remove(key);
+                c = null;
+            }
+            maybeCleanupLocked(now);
         }
-        if (c == null) {
-            return null;
-        } else {
-            return c.getObjecT();
-        }
-
+        return c == null ? null : c.getObjecT();
     }
 
     /**
@@ -106,8 +116,14 @@ public class Cache<K, T> {
      */
     public boolean contains(K key) {
         synchronized (cacheMap) {
-            cleanup();
-            return cacheMap.containsKey(key);
+            long now = System.currentTimeMillis();
+            CacheObject c = cacheMap.get(key);
+            if (c != null && isExpired(c, now)) {
+                cacheMap.remove(key);
+                c = null;
+            }
+            maybeCleanupLocked(now);
+            return c != null;
         }
     }
 
@@ -119,6 +135,9 @@ public class Cache<K, T> {
     public void renew(K key) {
         synchronized (cacheMap) {
             CacheObject cacheObject = cacheMap.get(key);
+            if (cacheObject == null) {
+                return;
+            }
             cacheObject.createdAt = System.currentTimeMillis();
             cacheMap.put(key, cacheObject);
         }
@@ -154,40 +173,57 @@ public class Cache<K, T> {
      */
     public long getCacheTimeInSeconds(K key) {
         synchronized (cacheMap) {
-            long time = System.currentTimeMillis() - cacheMap.get(key).createdAt;
+            CacheObject cacheObject = cacheMap.get(key);
+            if (cacheObject == null) {
+                return -1L;
+            }
+            long time = System.currentTimeMillis() - cacheObject.createdAt;
             return time / 1000;
         }
+    }
+
+    private boolean isExpired(CacheObject c, long now) {
+        return c.type != CacheType.STATIC && timeToLive != -1 && now > timeToLive + c.createdAt;
+    }
+
+    /** Must be called with {@code cacheMap} held. */
+    private void sweepExpiredLocked(long now) {
+        Iterator<CacheObject> iterator = cacheMap.values().iterator();
+        while (iterator.hasNext()) {
+            if (isExpired(iterator.next(), now)) {
+                iterator.remove();
+            }
+        }
+    }
+
+    /**
+     * Runs a full sweep at most once per second (or once per TTL when the TTL
+     * is shorter) so reads stay O(1) instead of scanning the whole map.
+     * Must be called with {@code cacheMap} held.
+     */
+    private void maybeCleanupLocked(long now) {
+        if (timeToLive == -1) {
+            return;
+        }
+        long interval = Math.min(MAX_CLEANUP_INTERVAL_MS, Math.max(1L, timeToLive));
+        if (now - lastCleanupAt < interval) {
+            return;
+        }
+        lastCleanupAt = now;
+        sweepExpiredLocked(now);
     }
 
     /**
      * Remove all expired Objects from the InMemory Cache
      */
-    @SuppressWarnings("unchecked")
     public void cleanup() {
-
-        long now = System.currentTimeMillis();
-        ArrayList<K> deleteKey;
-
-        synchronized (cacheMap) {
-            Iterator itr = cacheMap.keySet().iterator();
-
-            deleteKey = new ArrayList<>((cacheMap.size() / 2) + 1);
-            K key;
-            CacheObject c;
-
-            while (itr.hasNext()) {
-                key = (K) itr.next();
-                c = (CacheObject) cacheMap.get(key);
-                if (c != null && c.type != CacheType.STATIC && timeToLive != -1 && (now > (timeToLive + c.createdAt))) {
-                    deleteKey.add(key);
-                }
-            }
+        if (timeToLive == -1) {
+            return;
         }
-
-        for (K key : deleteKey) {
-            synchronized (cacheMap) {
-                cacheMap.remove(key);
-            }
+        long now = System.currentTimeMillis();
+        synchronized (cacheMap) {
+            sweepExpiredLocked(now);
+            lastCleanupAt = now;
         }
     }
 

@@ -19,6 +19,30 @@ public class RestActionServiceMixedParamsTest {
         purePathParameters_onlyArgumentsUsed();
         requestParameter_isInjectedWithoutConsumingArgumentOrBodySlot();
         requestParameter_asOnlyPostParameter_isNotDeserializedFromBody();
+        postBody_usesRequestContentTypeGeneratorForPojo();
+    }
+
+    public void postBody_usesRequestContentTypeGeneratorForPojo() throws Exception {
+        // Arrange — endpoint consumes */*, client sends JSON
+        JsonBodyEndpoint endpointObject = new JsonBodyEndpoint();
+        Method method = JsonBodyEndpoint.class.getDeclaredMethod("create", JsonPayload.class);
+        RestEndpoint endpoint = new RestEndpoint("/items", method, endpointObject);
+        LinkedHashMap<String, String> headers = new LinkedHashMap<>();
+        headers.put("Content-Type", "application/json");
+        RestHttpRequest request = new RestHttpRequest(
+                headers,
+                new LinkedHashMap<String, String>(),
+                new LinkedHashMap<String, String>(),
+                null, "POST",
+                "/items",
+                "{\"name\":\"json-item\"}");
+
+        // Act
+        Response response = new RestActionService(endpoint, Collections.<String>emptyList()).process(request);
+
+        // Assert — generator must follow the request Content-Type, not the accept pattern
+        TestSupport.assertEquals("json-item", bodyFromResponse(response),
+                "Body POJO must be deserialized with the JSON generator selected from Content-Type");
     }
 
     public void mixedPathAndBodyParameters_bothResolved() throws Exception {
@@ -177,6 +201,17 @@ public class RestActionServiceMixedParamsTest {
         public Response requestOnly(RestHttpRequest request) {
             return new Response().OK().ContentType("text/plain")
                     .data(request.getHeader("X-Client"));
+        }
+    }
+
+    public static class JsonPayload {
+        public String name;
+    }
+
+    public static class JsonBodyEndpoint {
+        @Action(path = "/items", consume = "*/*")
+        public Response create(JsonPayload payload) {
+            return new Response().OK().ContentType("text/plain").data(payload.name);
         }
     }
 }

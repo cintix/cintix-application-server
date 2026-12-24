@@ -33,20 +33,7 @@ public class EntityManager {
     public static <T> T create(Class<T> instance, Connection connection) {
         T entityManager = (T) getEntityManager(instance);
         if (entityManager != null) {
-            Field[] fields = entityManager.getClass().getDeclaredFields();
-            for (Field field : fields) {
-                if (field.isAnnotationPresent(InjectConnection.class) && Connection.class.isAssignableFrom(field.getType())) {
-                    field.setAccessible(true);
-                    try {
-                        if (connection != null && !connection.isClosed()) {
-                            field.set(entityManager, connection);
-                        }
-                    } catch (IllegalArgumentException | IllegalAccessException | SQLException ex) {
-                        Logger.getLogger(EntityManager.class.getName()).log(Level.SEVERE, null, ex);
-                    }
-
-                }
-            }
+            injectConnection(entityManager, connection);
             return entityManager;
         }
         return null;
@@ -55,23 +42,37 @@ public class EntityManager {
     public static <T> T create(Class<T> instance, TransactionableConnection connection) {
         T entityManager = (T) getEntityManager(instance);
         if (entityManager != null) {
-            Field[] fields = entityManager.getClass().getDeclaredFields();
+            injectConnection(entityManager, connection == null ? null : connection.getConnection());
+            return entityManager;
+        }
+        return null;
+    }
+
+    private static void injectConnection(Object entityManager, Connection connection) {
+        if (connection == null) {
+            return;
+        }
+        try {
+            if (connection.isClosed()) {
+                return;
+            }
+        } catch (SQLException ex) {
+            Logger.getLogger(EntityManager.class.getName()).log(Level.SEVERE, null, ex);
+            return;
+        }
+        for (Class<?> current = entityManager.getClass(); current != null && current != Object.class; current = current.getSuperclass()) {
+            Field[] fields = current.getDeclaredFields();
             for (Field field : fields) {
                 if (field.isAnnotationPresent(InjectConnection.class) && Connection.class.isAssignableFrom(field.getType())) {
                     field.setAccessible(true);
                     try {
-                        if (connection != null && !connection.isClosed()) {
-                            field.set(entityManager, connection.getConnection());
-                        }
-                    } catch (IllegalArgumentException | IllegalAccessException | SQLException ex) {
+                        field.set(entityManager, connection);
+                    } catch (IllegalArgumentException | IllegalAccessException ex) {
                         Logger.getLogger(EntityManager.class.getName()).log(Level.SEVERE, null, ex);
                     }
-
                 }
             }
-            return entityManager;
         }
-        return null;
     }
 
     /**
@@ -100,19 +101,7 @@ public class EntityManager {
     public static <T> T instance(Class<T> instance, TransactionableConnection connection) {
         try {
             T entityManager = (T) instance.newInstance();
-            Field[] fields = entityManager.getClass().getDeclaredFields();
-            for (Field field : fields) {
-                if (field.isAnnotationPresent(InjectConnection.class) && Connection.class.isAssignableFrom(field.getType())) {
-                    field.setAccessible(true);
-                    try {
-                        if (connection != null && !connection.isClosed()) {
-                            field.set(entityManager, connection.getConnection());
-                        }
-                    } catch (IllegalArgumentException | IllegalAccessException | SQLException ex) {
-                        Logger.getLogger(EntityManager.class.getName()).log(Level.SEVERE, null, ex);
-                    }
-                }
-            }
+            injectConnection(entityManager, connection == null ? null : connection.getConnection());
             return entityManager;
         } catch (InstantiationException ex) {
             Logger.getLogger(EntityManager.class.getName()).log(Level.SEVERE, null, ex);
@@ -132,19 +121,7 @@ public class EntityManager {
     public static <T> T instance(Class<T> instance, Connection connection) {
         try {
             T entityManager = (T) instance.newInstance();
-            Field[] fields = entityManager.getClass().getDeclaredFields();
-            for (Field field : fields) {
-                if (field.isAnnotationPresent(InjectConnection.class) && Connection.class.isAssignableFrom(field.getType())) {
-                    field.setAccessible(true);
-                    try {
-                        if (connection != null && !connection.isClosed()) {
-                            field.set(entityManager, connection);
-                        }
-                    } catch (IllegalArgumentException | IllegalAccessException | SQLException ex) {
-                        Logger.getLogger(EntityManager.class.getName()).log(Level.SEVERE, null, ex);
-                    }
-                }
-            }
+            injectConnection(entityManager, connection);
             return entityManager;
         } catch (InstantiationException ex) {
             Logger.getLogger(EntityManager.class.getName()).log(Level.SEVERE, null, ex);

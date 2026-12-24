@@ -12,7 +12,7 @@ public class SignedBy {
     private String city;
     private String state;
     private String country;
-    private long validity = 1096 * 3; // 3 years
+    private long validity = 365 * 3; // 3 years
     private String alias;
 
     public SignedBy() {

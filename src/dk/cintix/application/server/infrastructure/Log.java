@@ -3,6 +3,7 @@ package dk.cintix.application.server.infrastructure;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
 import java.util.Date;
 import java.util.logging.Level;
@@ -16,18 +17,23 @@ public class Log {
 
     private static final Logger fallbackLogger = Logger.getLogger(Log.class.getName());
     private static final ThreadLocal<SimpleDateFormat> dateFormat =
-        ThreadLocal.withInitial(() -> new SimpleDateFormat("YYYY-MM-dd HH:mm:ss.SSS"));
+        ThreadLocal.withInitial(() -> new SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS"));
     private static final Object INSTANCE_LOCK = new Object();
     private static volatile Log instance = null;
-    private final String filename = "log/server.log";
+    private final String filename;
     private FileOutputStream stream = null;
     private int maxTurnOvers = 5;
 
     private Log() {
+        this("log/server.log");
         File logDirectory = new File("log");
         if (!logDirectory.isDirectory()) {
             logDirectory.mkdir();
         }
+    }
+
+    Log(String filename) {
+        this.filename = filename;
     }
 
     public static Log instance() {
@@ -58,11 +64,11 @@ public class Log {
     }
 
     public void warn(String s) {
-        appendToLog("WARRING", s);
+        appendToLog("WARN", s);
     }
 
     public void warn(Object o) {
-        appendToLog("WARRING", o);
+        appendToLog("WARN", o);
     }
 
     public void debug(String s) {
@@ -81,7 +87,7 @@ public class Log {
         return 0;
     }
 
-    public void turn() {
+    public synchronized void turn() {
         int moveFrom = maxTurnOvers;
 
         for (int index = 1; index <= maxTurnOvers; index++) {
@@ -105,7 +111,7 @@ public class Log {
         moveLogFiles(maxTurnOvers);
     }
 
-    private void moveLogFiles(int moveFrom) {
+    private synchronized void moveLogFiles(int moveFrom) {
         if (moveFrom == maxTurnOvers) {
             File mustGo = new File(filename + "." + maxTurnOvers);
             mustGo.delete();
@@ -125,7 +131,7 @@ public class Log {
         }
     }
 
-    private void close() {
+    private synchronized void close() {
         if (stream != null) {
             try {
                 stream.flush();
@@ -137,7 +143,7 @@ public class Log {
         }
     }
 
-    public void reset() {
+    public synchronized void reset() {
         try {
             if (stream != null) {
                 stream.flush();
@@ -158,7 +164,8 @@ public class Log {
             if (stream == null) {
                 stream = new FileOutputStream(filename, true);
             }
-            stream.write(("[" + level + "][" + dateFormat.get().format(new Date()) + "] " + s.toString() + "\n").getBytes());
+            stream.write(("[" + level + "][" + dateFormat.get().format(new Date()) + "] " + s.toString() + "\n")
+                    .getBytes(StandardCharsets.UTF_8));
         } catch (Exception exception) {
             fallbackLogger.log(Level.WARNING, "Failed to write to log file", exception);
         }

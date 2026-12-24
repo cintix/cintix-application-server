@@ -3,6 +3,7 @@ package dk.cintix.application.server.modules.mcp;
 import dk.cintix.application.server.infrastructure.annotations.McpParam;
 import dk.cintix.application.server.modules.http.server.endpoint.RestHttpRequest;
 import dk.cintix.application.server.infrastructure.annotations.McpTool;
+import dk.cintix.application.server.modules.http.server.services.RequestInjection;
 import dk.cintix.application.server.modules.http.server.services.domain.models.RestEndpoint;
 import java.lang.reflect.Method;
 import java.lang.reflect.Parameter;
@@ -46,10 +47,16 @@ public class McpRegistry {
     }
 
     public void register(Object handler) {
-        Class<?> cls = handler.getClass();
-        for (Method method : cls.getDeclaredMethods()) {
+        RequestInjection.installProxy(handler);
+        Map<String, Method> methods = collectMethods(handler.getClass());
+        for (Method method : methods.values()) {
             McpTool tool = method.getAnnotation(McpTool.class);
             if (tool == null) {
+                continue;
+            }
+            try {
+                method.setAccessible(true);
+            } catch (RuntimeException ignored) {
                 continue;
             }
             String name = tool.name().isEmpty() ? method.getName() : tool.name();
@@ -70,6 +77,22 @@ public class McpRegistry {
 
             tools.put(name, new ToolEntry(name, description, method, handler, params));
         }
+    }
+
+    private static Map<String, Method> collectMethods(Class<?> type) {
+        Map<String, Method> collected = new LinkedHashMap<>();
+        for (Class<?> current = type; current != null && current != Object.class; current = current.getSuperclass()) {
+            for (Method method : current.getDeclaredMethods()) {
+                if (method.isSynthetic() || method.isBridge()) {
+                    continue;
+                }
+                String signature = method.getName() + java.util.Arrays.toString(method.getParameterTypes());
+                if (!collected.containsKey(signature)) {
+                    collected.put(signature, method);
+                }
+            }
+        }
+        return collected;
     }
 
     public void scanRegisteredEndpoints(Map<String, Map<String, RestEndpoint>> pathMapping) {

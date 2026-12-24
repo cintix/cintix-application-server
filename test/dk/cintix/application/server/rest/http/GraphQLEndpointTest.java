@@ -6,14 +6,14 @@ import dk.cintix.application.server.infrastructure.modules.PluginContext;
 import dk.cintix.application.server.modules.graphql.GraphQLModule;
 import dk.cintix.application.server.modules.graphql.endpoint.GraphQLEndpoint;
 import dk.cintix.application.server.modules.graphql.services.GraphQLModuleService;
+import dk.cintix.application.server.modules.graphql.services.domain.GraphQLException;
+import dk.cintix.application.server.modules.graphql.services.domain.parser.Lexer;
+import dk.cintix.application.server.modules.graphql.services.domain.parser.Token;
 import dk.cintix.application.server.modules.http.server.endpoint.RestHttpRequest;
 import dk.cintix.application.server.modules.http.server.endpoint.RestHttpServer;
 import dk.cintix.application.server.modules.http.server.services.domain.models.Response;
-import dk.cintix.application.server.modules.http.server.services.domain.models.RestEndpoint;
-import java.lang.reflect.Field;
-import java.lang.reflect.Method;
 import java.util.LinkedHashMap;
-import java.util.Map;
+import java.util.List;
 
 public class GraphQLEndpointTest {
 
@@ -34,6 +34,41 @@ public class GraphQLEndpointTest {
         deeplyNestedQuery_returnsError();
         queryWithTooManySelections_returnsError();
         internalServiceError_returnsInternalErrorWithoutDetails();
+        serviceGraphQLException_returns400WithMessage();
+        deeplyNestedObjectArgument_returnsError();
+        nonPublicAndStaticFieldsAreNotProjected();
+        shadowedPublicFieldInSuperclass_isStillProjected();
+        inheritedQueryMethod_isRegistered();
+        stringEscapes_areDecodedInStringLiterals();
+        invalidStringEscape_isRejected();
+    }
+
+    public void stringEscapes_areDecodedInStringLiterals() {
+        // Arrange — a GraphQL string exercising every RFC 8259 escape
+        String source = "\"a\\\"b\\\\c\\/d\\b\\f\\n\\r\\t\\u0041\"";
+
+        // Act
+        List<Token> tokens = new Lexer(source).tokenize();
+
+        // Assert
+        TestSupport.assertEquals(2, tokens.size(), "Expected one string token plus EOF");
+        TestSupport.assertEquals("a\"b\\c/d\b\f\n\r\tA", tokens.get(0).getText(),
+                "String escapes must be decoded, not kept as backslash sequences");
+    }
+
+    public void invalidStringEscape_isRejected() {
+        // Arrange — \q is not a valid escape sequence
+        boolean threw = false;
+
+        // Act
+        try {
+            new Lexer("\"bad\\q\"").tokenize();
+        } catch (GraphQLException e) {
+            threw = true;
+        }
+
+        // Assert
+        TestSupport.assertTrue(threw, "Invalid escape sequence must raise GraphQLException");
     }
 
     public void pluginRegistersGraphQLEndpoint() throws Exception {
@@ -45,8 +80,8 @@ public class GraphQLEndpointTest {
         RestHttpRequest request = new RestHttpRequest(new LinkedHashMap<String, String>(), new LinkedHashMap<String, String>(), new LinkedHashMap<String, String>(), null, "POST", "/graphql", "{ hello }");
 
         // Act
-        Response response = handle(server, request);
-        String json = bodyFromResponse(response);
+        Response response = RestHttpServerDispatch.handle(server, request);
+        String json = RestHttpServerDispatch.bodyFromResponse(response);
 
         // Assert
         TestSupport.assertTrue(json.contains("hello"), "Plugin endpoint should contain hello key");
@@ -60,7 +95,7 @@ public class GraphQLEndpointTest {
 
         // Act
         Response response = endpoint.handle(query);
-        String json = bodyFromResponse(response);
+        String json = RestHttpServerDispatch.bodyFromResponse(response);
 
         // Assert
         TestSupport.assertTrue(json.contains("hello"), "Response should contain hello key");
@@ -74,7 +109,7 @@ public class GraphQLEndpointTest {
 
         // Act
         Response response = endpoint.handle(query);
-        String json = bodyFromResponse(response);
+        String json = RestHttpServerDispatch.bodyFromResponse(response);
 
         // Assert
         TestSupport.assertTrue(json.contains("greet"), "Response should contain greet key");
@@ -88,7 +123,7 @@ public class GraphQLEndpointTest {
 
         // Act
         Response response = endpoint.handle(query);
-        String json = bodyFromResponse(response);
+        String json = RestHttpServerDispatch.bodyFromResponse(response);
 
         // Assert
         TestSupport.assertTrue(json.contains("createItem"), "Response should contain createItem key");
@@ -104,7 +139,7 @@ public class GraphQLEndpointTest {
 
         // Act
         Response response = endpoint.handle(query);
-        String json = bodyFromResponse(response);
+        String json = RestHttpServerDispatch.bodyFromResponse(response);
 
         // Assert
         TestSupport.assertEquals(400, response.getStatus(), "Malformed query should return 400");
@@ -118,7 +153,7 @@ public class GraphQLEndpointTest {
 
         // Act
         Response response = endpoint.handle(query);
-        String json = bodyFromResponse(response);
+        String json = RestHttpServerDispatch.bodyFromResponse(response);
 
         // Assert
         TestSupport.assertEquals(400, response.getStatus(), "Unknown query should return 400");
@@ -132,7 +167,7 @@ public class GraphQLEndpointTest {
 
         // Act
         Response response = endpoint.handle(query);
-        String json = bodyFromResponse(response);
+        String json = RestHttpServerDispatch.bodyFromResponse(response);
 
         // Assert
         TestSupport.assertTrue(json.contains("user"), "Response should contain user key");
@@ -150,7 +185,7 @@ public class GraphQLEndpointTest {
 
         // Act
         Response response = endpoint.handle(query);
-        String json = bodyFromResponse(response);
+        String json = RestHttpServerDispatch.bodyFromResponse(response);
 
         // Assert
         TestSupport.assertEquals(400, response.getStatus(), "Unknown argument should return 400");
@@ -165,7 +200,7 @@ public class GraphQLEndpointTest {
 
         // Act
         Response response = endpoint.handle(query);
-        String json = bodyFromResponse(response);
+        String json = RestHttpServerDispatch.bodyFromResponse(response);
 
         // Assert
         TestSupport.assertEquals(400, response.getStatus(), "Missing argument should return 400");
@@ -180,7 +215,7 @@ public class GraphQLEndpointTest {
 
         // Act
         Response response = endpoint.handle(query);
-        String json = bodyFromResponse(response);
+        String json = RestHttpServerDispatch.bodyFromResponse(response);
 
         // Assert
         TestSupport.assertEquals(400, response.getStatus(), "Unknown projection field should return 400");
@@ -195,7 +230,7 @@ public class GraphQLEndpointTest {
 
         // Act
         Response response = endpoint.handle(query);
-        String json = bodyFromResponse(response);
+        String json = RestHttpServerDispatch.bodyFromResponse(response);
 
         // Assert
         TestSupport.assertEquals(200, response.getStatus(), "Numeric arguments should be accepted");
@@ -213,7 +248,7 @@ public class GraphQLEndpointTest {
 
         // Act
         Response response = endpoint.handle(query);
-        String json = bodyFromResponse(response);
+        String json = RestHttpServerDispatch.bodyFromResponse(response);
 
         // Assert
         TestSupport.assertEquals(200, response.getStatus(), "Enum argument should be accepted");
@@ -227,7 +262,7 @@ public class GraphQLEndpointTest {
 
         // Act
         Response response = endpoint.handle(query);
-        String json = bodyFromResponse(response);
+        String json = RestHttpServerDispatch.bodyFromResponse(response);
 
         // Assert
         TestSupport.assertEquals(400, response.getStatus(), "Type mismatch should return 400");
@@ -242,7 +277,7 @@ public class GraphQLEndpointTest {
 
         // Act
         Response response = endpoint.handle(query);
-        String json = bodyFromResponse(response);
+        String json = RestHttpServerDispatch.bodyFromResponse(response);
 
         // Assert
         TestSupport.assertEquals(400, response.getStatus(), "Deeply nested query should return 400");
@@ -257,7 +292,7 @@ public class GraphQLEndpointTest {
 
         // Act
         Response response = endpoint.handle(query);
-        String json = bodyFromResponse(response);
+        String json = RestHttpServerDispatch.bodyFromResponse(response);
 
         // Assert
         TestSupport.assertEquals(400, response.getStatus(), "Too many selections should return 400");
@@ -272,12 +307,98 @@ public class GraphQLEndpointTest {
 
         // Act
         Response response = endpoint.handle(query);
-        String json = bodyFromResponse(response);
+        String json = RestHttpServerDispatch.bodyFromResponse(response);
 
         // Assert
         TestSupport.assertEquals(500, response.getStatus(), "Internal service error should return 500");
         TestSupport.assertTrue(json.contains("errors"), "Internal service error should contain errors key");
         TestSupport.assertFalse(json.contains("top-secret-detail"), "Internal service error must not leak exception details");
+    }
+
+    public void serviceGraphQLException_returns400WithMessage() throws Exception {
+        // Arrange — a service that deliberately raises a client-safe error
+        GraphQLEndpoint endpoint = new GraphQLEndpoint(new ClientErrorService());
+        String query = "{ bad }";
+
+        // Act
+        Response response = endpoint.handle(query);
+        String json = RestHttpServerDispatch.bodyFromResponse(response);
+
+        // Assert — the message must surface verbatim as 400, not a 500
+        TestSupport.assertEquals(400, response.getStatus(), "GraphQLException should return 400");
+        TestSupport.assertTrue(json.contains("client-safe-message"),
+                "GraphQLException message must reach the client: " + json);
+    }
+
+    public void deeplyNestedObjectArgument_returnsError() throws Exception {
+        // Arrange — object literal nested deeper than the parser's value limit
+        GraphQLEndpoint endpoint = new GraphQLEndpoint(new GreetService());
+        String value = "null";
+        for (int i = 0; i < 11; i++) {
+            value = "{ a: " + value + " }";
+        }
+        String query = "{ greet(name: " + value + ") }";
+
+        // Act
+        Response response = endpoint.handle(query);
+        String json = RestHttpServerDispatch.bodyFromResponse(response);
+
+        // Assert
+        TestSupport.assertEquals(400, response.getStatus(), "Deeply nested object value should return 400");
+        TestSupport.assertTrue(json.contains("maximum depth"),
+                "Object value depth limit should be reported: " + json);
+    }
+
+    public void nonPublicAndStaticFieldsAreNotProjected() throws Exception {
+        // Arrange
+        GraphQLEndpoint endpoint = new GraphQLEndpoint(new RestrictedUserService());
+
+        // Act — public instance field works
+        Response allowed = endpoint.handle("{ restricted { shown } }");
+        String allowedJson = RestHttpServerDispatch.bodyFromResponse(allowed);
+
+        // Act — private field must not be readable through projection
+        Response privateField = endpoint.handle("{ restricted { secret } }");
+        String privateJson = RestHttpServerDispatch.bodyFromResponse(privateField);
+
+        // Act — static field must not be readable through projection
+        Response staticField = endpoint.handle("{ restricted { STATIC_FIELD } }");
+        String staticJson = RestHttpServerDispatch.bodyFromResponse(staticField);
+
+        // Assert
+        TestSupport.assertEquals(200, allowed.getStatus(), "Public field should be projected");
+        TestSupport.assertTrue(allowedJson.contains("visible"), "Public field value missing: " + allowedJson);
+        TestSupport.assertEquals(400, privateField.getStatus(), "Private field must be rejected");
+        TestSupport.assertFalse(privateJson.contains("hidden"), "Private field leaked: " + privateJson);
+        TestSupport.assertEquals(400, staticField.getStatus(), "Static field must be rejected");
+    }
+
+    public void shadowedPublicFieldInSuperclass_isStillProjected() throws Exception {
+        // Arrange — a private subclass field shadows a public superclass field
+        GraphQLEndpoint endpoint = new GraphQLEndpoint(new ShadowedFieldService());
+
+        // Act
+        Response response = endpoint.handle("{ shadowed { value } }");
+        String json = RestHttpServerDispatch.bodyFromResponse(response);
+
+        // Assert — the public superclass field must still be found
+        TestSupport.assertEquals(200, response.getStatus(), "Public superclass field should be projected: " + json);
+        TestSupport.assertTrue(json.contains("base-value"), "Superclass field value missing: " + json);
+        TestSupport.assertFalse(json.contains("secret-value"), "Private shadow field leaked: " + json);
+    }
+
+    public void inheritedQueryMethod_isRegistered() throws Exception {
+        // Arrange — query method declared in a superclass
+        GraphQLEndpoint endpoint = new GraphQLEndpoint(new ChildQueryService());
+        String query = "{ base }";
+
+        // Act
+        Response response = endpoint.handle(query);
+        String json = RestHttpServerDispatch.bodyFromResponse(response);
+
+        // Assert
+        TestSupport.assertEquals(200, response.getStatus(), "Inherited @Query should be found");
+        TestSupport.assertTrue(json.contains("from-base"), "Inherited query result missing: " + json);
     }
 
     private String nestedQuery(int depth) {
@@ -298,26 +419,6 @@ public class GraphQLEndpointTest {
         }
         sb.append("}");
         return sb.toString();
-    }
-
-    private String bodyFromResponse(Response response) {
-        String raw = new String(response.build());
-        int split = raw.indexOf("\r\n\r\n");
-        if (split == -1) {
-            return "";
-        }
-        return raw.substring(split + 4);
-    }
-
-    @SuppressWarnings("unchecked")
-    private Response handle(RestHttpServer server, RestHttpRequest request) throws Exception {
-        Field pathMappingField = RestHttpServer.class.getDeclaredField("pathMapping");
-        pathMappingField.setAccessible(true);
-        Map<String, Map<String, RestEndpoint>> pathMapping = (Map<String, Map<String, RestEndpoint>>) pathMappingField.get(server);
-
-        Method handleRequestMapping = RestHttpServer.class.getDeclaredMethod("handleRequestMapping", Map.class, RestHttpRequest.class);
-        handleRequestMapping.setAccessible(true);
-        return (Response) handleRequestMapping.invoke(server, pathMapping, request);
     }
 
     // -- Test services and models --
@@ -410,6 +511,55 @@ public class GraphQLEndpointTest {
         @GraphQLModule.Query("boom")
         public String boom() {
             throw new IllegalStateException("top-secret-detail");
+        }
+    }
+
+    public static class ClientErrorService {
+        @GraphQLModule.Query("bad")
+        public String bad() {
+            throw new GraphQLException("client-safe-message");
+        }
+    }
+
+    public static class RestrictedUserService {
+        @GraphQLModule.Query("restricted")
+        public RestrictedUser restricted() {
+            return new RestrictedUser();
+        }
+    }
+
+    public static class RestrictedUser {
+        public String shown = "visible";
+        private String secret = "hidden";
+        public static String STATIC_FIELD = "static";
+    }
+
+    public static class BaseQueryService {
+        @GraphQLModule.Query("base")
+        public String base() {
+            return "from-base";
+        }
+    }
+
+    public static class ShadowedFieldService {
+        @GraphQLModule.Query("shadowed")
+        public ChildShadow shadowed() {
+            return new ChildShadow();
+        }
+    }
+
+    public static class BaseShadow {
+        public String value = "base-value";
+    }
+
+    public static class ChildShadow extends BaseShadow {
+        private String value = "secret-value";
+    }
+
+    public static class ChildQueryService extends BaseQueryService {
+        @GraphQLModule.Query("child")
+        public String child() {
+            return "from-child";
         }
     }
 }

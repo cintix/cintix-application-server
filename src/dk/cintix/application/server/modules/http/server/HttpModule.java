@@ -19,12 +19,12 @@ import java.net.InetSocketAddress;
 public interface HttpModule {
     public static final class EndpointInfo {
         private final String path;
-        private final Method method;
+        private final Method resolvedMethod;
         private final Object handler;
 
         public EndpointInfo(String path, Method method, Object handler) {
             this.path = path;
-            this.method = method;
+            this.resolvedMethod = ReflectionUtil.getBestDescribedMethod(method, handler);
             this.handler = handler;
         }
 
@@ -33,7 +33,7 @@ public interface HttpModule {
         }
 
         public Method getMethod() {
-            return ReflectionUtil.getBestDescribedMethod(method, handler);
+            return resolvedMethod;
         }
 
         public Object getHandler() {

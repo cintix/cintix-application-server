@@ -46,12 +46,50 @@ public class Lexer {
     private String readString() {
         pos++; // skip "
         StringBuilder sb = new StringBuilder();
-        while (pos < text.length() && text.charAt(pos) != '"') {
-            sb.append(text.charAt(pos++));
+        while (pos < text.length()) {
+            char c = text.charAt(pos++);
+            if (c == '"') {
+                return sb.toString();
+            }
+            if (c == '\\') {
+                if (pos >= text.length()) {
+                    throw new GraphQLException("Unterminated string");
+                }
+                char escaped = text.charAt(pos++);
+                switch (escaped) {
+                    case '"': sb.append('"'); break;
+                    case '\\': sb.append('\\'); break;
+                    case '/': sb.append('/'); break;
+                    case 'b': sb.append('\b'); break;
+                    case 'f': sb.append('\f'); break;
+                    case 'n': sb.append('\n'); break;
+                    case 'r': sb.append('\r'); break;
+                    case 't': sb.append('\t'); break;
+                    case 'u': sb.append(readUnicodeEscape()); break;
+                    default:
+                        throw new GraphQLException("Invalid escape sequence: \\" + escaped + " at " + (pos - 1));
+                }
+            } else {
+                sb.append(c);
+            }
         }
-        if (pos >= text.length()) throw new GraphQLException("Unterminated string");
-        pos++; // skip closing "
-        return sb.toString();
+        throw new GraphQLException("Unterminated string");
+    }
+
+    private char readUnicodeEscape() {
+        if (pos + 4 > text.length()) {
+            throw new GraphQLException("Incomplete unicode escape at " + pos);
+        }
+        int value = 0;
+        for (int index = 0; index < 4; index++) {
+            char digit = text.charAt(pos++);
+            int parsed = Character.digit(digit, 16);
+            if (parsed < 0) {
+                throw new GraphQLException("Invalid unicode escape digit: " + digit + " at " + (pos - 1));
+            }
+            value = (value << 4) | parsed;
+        }
+        return (char) value;
     }
 
     private String readNumber() {

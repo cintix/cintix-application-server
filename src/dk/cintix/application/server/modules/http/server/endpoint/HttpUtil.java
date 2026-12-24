@@ -68,8 +68,18 @@ public class HttpUtil {
             }
             rawRequest.append(requestLines[index]);
         }
-        String body = rawRequest.toString();
+        parsePostFields(rawRequest.toString(), contentType, postFields, postValues);
+    }
 
+    /**
+     * Parses a body that has already been separated from its headers.
+     *
+     * <p>Keeping the header and body apart means the body is never split into
+     * lines and rejoined — the raw body stays byte-for-byte intact, including
+     * any trailing newlines and embedded line breaks.</p>
+     */
+    public static void parsePostFields(String body, String contentType,
+            final Map<String, String> postFields, final Map<String, List<String>> postValues) {
         postFields.put("!RAW", body);
 
         if (!isFormContentType(contentType)) {
@@ -80,13 +90,23 @@ public class HttpUtil {
         // fields — not just the first one.
         String[] postParams = body.split("[&\\r\\n]+");
         for (int index = 0; index < postParams.length; index++) {
-            if (postParams[index].contains("=")) {
-                String[] keyValue = postParams[index].split("=", 2);
-                String value = (keyValue.length > 1 && keyValue[1] != null) ? keyValue[1].trim() : "";
+            String param = postParams[index];
+            if (param.isEmpty()) {
+                continue;
+            }
+            if (param.contains("=")) {
+                String[] keyValue = param.split("=", 2);
+                String value = (keyValue.length > 1 && keyValue[1] != null) ? keyValue[1] : "";
                 String key = urlDecode(keyValue[0].trim());
                 String decoded = urlDecode(value);
                 postFields.put(key, decoded);
                 addValue(postValues, key, decoded);
+            } else {
+                // Valueless form keys map to an empty value, mirroring the
+                // query-string parser.
+                String key = urlDecode(param.trim());
+                postFields.put(key, "");
+                addValue(postValues, key, "");
             }
         }
     }
@@ -223,7 +243,7 @@ public class HttpUtil {
             for (int index = 0; index < queryStrins.length; index++) {
                 if (queryStrins[index].contains("=")) {
                     String[] keyValue = queryStrins[index].split("=", 2);
-                    String value = (keyValue.length > 1 && keyValue[1] != null) ? keyValue[1].trim() : "";
+                    String value = (keyValue.length > 1 && keyValue[1] != null) ? keyValue[1] : "";
                     String key = urlDecode(keyValue[0].trim());
                     String decoded = urlDecode(value);
                     queryStrings.put(key, decoded);
@@ -275,11 +295,47 @@ public class HttpUtil {
         return path.toString();
     }
 
+    /**
+     * Matches a request {@code Content-Type} against an endpoint's accepted
+     * media types. Parameters such as {@code charset} are ignored; matching is
+     * case-insensitive and must cover the whole media type, so
+     * {@code text/plain} does not match {@code text/plainx}. A comma-separated
+     * accept list is supported, as are subtype wildcards ({@code type/*}) and
+     * the full wildcard.
+     */
     public static boolean contentTypeMatch(String accept, String contentType) {
-        String patternString = "^" + accept.replaceAll("\\*", "\\\\S+").replaceAll("/", "\\\\/");
-        Pattern pattern = Pattern.compile(patternString);
-        Matcher matcher = pattern.matcher(contentType);
-        return matcher.find();
+        if (accept == null || contentType == null) {
+            return false;
+        }
+        String type = mediaType(contentType);
+        int actualSlash = type.indexOf('/');
+        if (actualSlash <= 0 || actualSlash == type.length() - 1) {
+            return false;
+        }
+        String actualType = type.substring(0, actualSlash);
+        String actualSubtype = type.substring(actualSlash + 1);
+
+        for (String candidate : accept.split(",")) {
+            String mediaRange = mediaType(candidate);
+            int slash = mediaRange.indexOf('/');
+            if (slash <= 0 || slash == mediaRange.length() - 1) {
+                continue;
+            }
+            String rangeType = mediaRange.substring(0, slash);
+            String rangeSubtype = mediaRange.substring(slash + 1);
+            boolean typeMatches = "*".equals(rangeType) || rangeType.equals(actualType);
+            boolean subtypeMatches = "*".equals(rangeSubtype) || rangeSubtype.equals(actualSubtype);
+            if (typeMatches && subtypeMatches) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static String mediaType(String headerValue) {
+        int parameters = headerValue.indexOf(';');
+        String value = parameters == -1 ? headerValue : headerValue.substring(0, parameters);
+        return value.trim().toLowerCase(Locale.ROOT);
     }
 
     public static String complieRegexFromPath(String path) {

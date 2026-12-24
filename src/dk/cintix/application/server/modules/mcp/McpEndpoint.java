@@ -6,9 +6,14 @@ import dk.cintix.application.server.infrastructure.annotations.Inject;
 import dk.cintix.application.server.infrastructure.annotations.POST;
 import dk.cintix.application.server.modules.http.server.endpoint.RestHttpRequest;
 import dk.cintix.application.server.modules.http.server.services.domain.models.Response;
+import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.logging.Level;
+import java.util.logging.Logger;
 
 public class McpEndpoint {
+
+    private static final Logger logger = Logger.getLogger(McpEndpoint.class.getName());
 
     @Inject
     private RestHttpRequest request;
@@ -24,16 +29,22 @@ public class McpEndpoint {
     @Action(path = "/mcp")
     public Response handle(String body) {
         try {
-            Map<String, Object> result = dispatcher.handle(body);
+            Map<String, Object> result = dispatcher.handle(body, request);
             if (result == null) {
                 // JSON-RPC notification: accepted, but no response body.
-                return new Response().Accpeted();
+                return new Response().Accepted();
             }
             return new Response().OK().ContentType("application/json").data(gson.toJson(result));
         } catch (Exception e) {
-            String msg = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
+            logger.log(Level.SEVERE, "MCP dispatch failed", e);
+            Map<String, Object> error = new LinkedHashMap<>();
+            error.put("jsonrpc", "2.0");
+            Map<String, Object> detail = new LinkedHashMap<>();
+            detail.put("code", -32603);
+            detail.put("message", "Internal error");
+            error.put("error", detail);
             return new Response().InternalServerError().ContentType("application/json")
-                    .data("{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32603,\"message\":\"" + msg + "\"}}");
+                    .data(gson.toJson(error));
         }
     }
 }

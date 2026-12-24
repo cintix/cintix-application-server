@@ -157,14 +157,24 @@ public class RequestAccumulator {
     }
 
     public byte[] toByteArray() {
-        if (!chunked || !chunkedComplete) {
+        if (!scanHeaders()) {
             return Arrays.copyOf(buffer, size);
         }
-        byte[] body = dechunkedBody();
-        byte[] request = new byte[headerEnd + body.length];
-        System.arraycopy(buffer, 0, request, 0, headerEnd);
-        System.arraycopy(body, 0, request, headerEnd, body.length);
-        return request;
+        if (chunked) {
+            if (!chunkedComplete) {
+                return Arrays.copyOf(buffer, size);
+            }
+            byte[] body = dechunkedBody();
+            byte[] request = new byte[headerEnd + body.length];
+            System.arraycopy(buffer, 0, request, 0, headerEnd);
+            System.arraycopy(body, 0, request, headerEnd, body.length);
+            return request;
+        }
+        // Bound the result to the declared body length: bytes read past the
+        // request belong to a pipelined follow-up, not to this body.
+        long end = (long) headerEnd + Math.max(0L, expectedBodyLength);
+        int length = end >= size ? size : (int) end;
+        return Arrays.copyOf(buffer, length);
     }
 
     // --- Header framing ----------------------------------------------------

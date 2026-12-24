@@ -5,23 +5,19 @@ import dk.cintix.application.server.infrastructure.ReflectionUtil;
 import dk.cintix.application.server.infrastructure.Status;
 import dk.cintix.application.server.infrastructure.annotations.Action;
 import dk.cintix.application.server.infrastructure.annotations.Cache;
-import dk.cintix.application.server.infrastructure.annotations.CacheByStatus;
-import dk.cintix.application.server.infrastructure.annotations.Inject;
 import dk.cintix.application.server.infrastructure.annotations.Static;
 import dk.cintix.application.server.modules.http.server.endpoint.HttpUtil;
-import dk.cintix.application.server.modules.http.server.endpoint.RequestContext;
 import dk.cintix.application.server.modules.http.server.endpoint.RestHttpRequest;
-import dk.cintix.application.server.modules.http.server.services.domain.models.CachedResponse;
 import dk.cintix.application.server.modules.http.server.services.domain.models.Response;
 import dk.cintix.application.server.modules.http.server.services.domain.models.RestEndpoint;
 import dk.cintix.application.server.modules.http.server.services.domain.ModelGenerator;
-import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Parameter;
-import java.util.Arrays;
-import java.util.Base64;
+import java.util.Collections;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.logging.Level;
 import java.util.logging.Logger;
@@ -33,10 +29,11 @@ import java.util.logging.Logger;
 public class RestActionService {
 
     private static final Logger logger = Logger.getLogger(RestActionService.class.getName());
-    private static final Map<String, dk.cintix.application.server.infrastructure.Cache> _CACHE_MAPS = new ConcurrentHashMap<>();
+    private static final String STATIC_CACHE_SLOT = "static";
+    private static final Map<RestEndpoint, ConcurrentHashMap<String, dk.cintix.application.server.infrastructure.Cache>> _CACHE_MAPS =
+            Collections.synchronizedMap(new WeakHashMap<RestEndpoint, ConcurrentHashMap<String, dk.cintix.application.server.infrastructure.Cache>>());
     private final List<String> arguments;
     private final RestEndpoint endpoint;
-    private ModelGenerator generator;
 
     public RestActionService(RestEndpoint endpoint, List<String> arguments) {
         this.arguments = arguments;
@@ -58,49 +55,33 @@ public class RestActionService {
     public Response process(RestHttpRequest request) {
         try {
 
-            RestHttpRequest requestProxy = RequestContext.proxy();
-            boolean hasInjectedRequest = false;
-            for (Field field : endpoint.getObject().getClass().getDeclaredFields()) {
-                if (field.isAnnotationPresent(Inject.class)) {
-                    if (field.getType().equals(RestHttpRequest.class)) {
-                        hasInjectedRequest = true;
-                        field.setAccessible(true);
-                        if (field.get(endpoint.getObject()) != requestProxy) {
-                            field.set(endpoint.getObject(), requestProxy);
-                        }
-                    }
-                }
-            }
+            boolean hasInjectedRequest = endpoint.hasInjectedRequest();
 
             Method original = endpoint.getMethod();
-            Method method = ReflectionUtil.getBestDescribedMethod(endpoint.getMethod(), endpoint.getObject());
+            Method method = endpoint.getResolvedMethod();
             Parameter[] parameterTypes = method.getParameters();
             Object[] methodArguments = new Object[parameterTypes.length];
 
             boolean readsRequest = hasInjectedRequest || hasRequestParameter(parameterTypes);
-            String cacheBaseId = baseId(method.toString());
-
-            CacheType cacheType = getCacheStategy(method);
+            boolean staticCache = method.isAnnotationPresent(Static.class);
+            Cache[] cacheRules = method.getAnnotationsByType(Cache.class);
+            CacheType cacheType = staticCache ? CacheType.STATIC
+                    : (cacheRules.length > 0 ? CacheType.DYNAMIC : CacheType.NONE);
             boolean useCache = (cacheType != CacheType.NONE) && !readsRequest;
-            dk.cintix.application.server.infrastructure.Cache cache = useCache ? _CACHE_MAPS.get(cacheBaseId) : null;
+            ConcurrentHashMap<String, dk.cintix.application.server.infrastructure.Cache> endpointCaches =
+                    useCache ? cachesFor(endpoint) : null;
 
             String accept = method.getAnnotation(Action.class).consume();
 
             if (!HttpUtil.contentTypeMatch(accept, request.getContentType())) {
                 return new Response().NotFound();
-            } else {
-                Map<String, ModelGenerator> contextGenerators = Response.getContextGenerators();
-                if (contextGenerators.containsKey(accept)) {
-                    generator = contextGenerators.get(accept);
-                } else {
-                    generator = contextGenerators.get("default");
-                }
             }
+            ModelGenerator generator = resolveGenerator(accept, request.getContentType());
             if (parameterTypes.length == 1 && arguments.isEmpty()
                     && !isRequestParameter(parameterTypes[0])
                     && (request.getMethod().toUpperCase().equals("POST") || request.getMethod().toUpperCase().equals("PUT"))) {
                 Parameter parameter = parameterTypes[0];
-                methodArguments[0] = valueFromType(parameter, request.getRawPost());
+                methodArguments[0] = valueFromType(parameter, request.getRawPost(), generator);
             } else {
                 int argumentIndex = 0;
                 for (int index = 0; index < parameterTypes.length; index++) {
@@ -111,52 +92,40 @@ public class RestActionService {
                     }
                     String value = (argumentIndex < arguments.size()) ? arguments.get(argumentIndex) : request.getRawPost();
                     argumentIndex++;
-                    methodArguments[index] = valueFromType(parameter, value);
+                    methodArguments[index] = valueFromType(parameter, value, generator);
                 }
             }
-            String requestId = useCache ? baseId(Arrays.toString(methodArguments)) : null;
-            if (useCache && cache != null) {
-                if (cache.contains(requestId)) {
-                    CachedResponse response = new CachedResponse(cache.get(requestId).toString().getBytes());
-                    if (response != null) {
-                        return response;
-                    }
+            String requestId = useCache ? cacheKey(arguments, request.getRawPost()) : null;
+            if (useCache) {
+                Response cached = lookupCached(endpointCaches, requestId);
+                if (cached != null) {
+                    return cached;
                 }
             }
 
             Response response;
-            RestHttpRequest previousRequest = RequestContext.bind(request);
+            boolean requestAccessed;
+            RequestContext.Scope previousRequest = RequestContext.bind(request);
             try {
                 response = (Response) original.invoke(endpoint.getObject(), methodArguments);
+                requestAccessed = RequestContext.currentRequestWasAccessed();
             } finally {
                 RequestContext.restore(previousRequest);
             }
 
-            if (useCache) {
-                if (cache == null) {
-                    CacheByStatus cacheByStatus = method.getAnnotation(CacheByStatus.class);
-                    String cachedResponseString = new String(response.build());
-
-                    if (cacheByStatus == null) {
-                        cache = new dk.cintix.application.server.infrastructure.Cache<String, String>(1);
-                    } else {
-                        int currentStatusCode = response.getStatus();
-                        for (Cache cacheOptions : cacheByStatus.value()) {
-                            if (isStatusDefinedInCache(cacheOptions.status(), currentStatusCode)) {
-                                cache = new dk.cintix.application.server.infrastructure.Cache<String, String>(cacheOptions.timeToLive(), cacheOptions.size());
-                                cache.put(requestId, cachedResponseString, cacheType);
-                            }
-                        }
-                    }
-                    cache.put(requestId, cachedResponseString, cacheType);
-                }
-                _CACHE_MAPS.put(cacheBaseId, cache);
+            if (useCache && !requestAccessed) {
+                storeCached(endpointCaches, staticCache, cacheRules, response, requestId);
             }
 
             return response;
         } catch (Exception exception) {
-            logger.log(Level.SEVERE, "Endpoint processing failed for " + endpoint.getPath(), exception);
-            return new Response().InternalServerError().data(exception.toString());
+            Throwable cause = exception;
+            if (exception instanceof java.lang.reflect.InvocationTargetException
+                    && exception.getCause() != null) {
+                cause = exception.getCause();
+            }
+            logger.log(Level.SEVERE, "Endpoint processing failed for " + endpoint.getPath(), cause);
+            return new Response().InternalServerError().ContentType("text/plain").data("Internal server error");
         }
     }
 
@@ -173,7 +142,7 @@ public class RestActionService {
         return false;
     }
 
-    private boolean isStatusDefinedInCache(Status[] status, int value) {
+    private static boolean isStatusDefinedInCache(Status[] status, int value) {
         for (int i = 0; i < status.length; i++) {
             if (status[i].getValue() == -1) {
                 return true;
@@ -185,27 +154,106 @@ public class RestActionService {
         return false;
     }
 
-    private String baseId(String name) {
-        return new String(Base64.getEncoder().encode(name.getBytes()));
+    private static ConcurrentHashMap<String, dk.cintix.application.server.infrastructure.Cache> cachesFor(RestEndpoint endpoint) {
+        synchronized (_CACHE_MAPS) {
+            ConcurrentHashMap<String, dk.cintix.application.server.infrastructure.Cache> caches = _CACHE_MAPS.get(endpoint);
+            if (caches == null) {
+                caches = new ConcurrentHashMap<>();
+                _CACHE_MAPS.put(endpoint, caches);
+            }
+            return caches;
+        }
     }
 
-    private Object valueFromType(Parameter parameter, String value) throws Exception {
+    private static String cacheKey(List<String> arguments, String rawPost) {
+        StringBuilder key = new StringBuilder();
+        for (String argument : arguments) {
+            if (argument == null) {
+                key.append("-1:");
+            } else {
+                key.append(argument.length()).append(':').append(argument);
+            }
+            key.append(';');
+        }
+        key.append("body:");
+        if (rawPost == null) {
+            key.append("-1;");
+        } else {
+            key.append(rawPost.length()).append(':').append(rawPost).append(';');
+        }
+        return key.toString();
+    }
+
+    private static Response lookupCached(
+            ConcurrentHashMap<String, dk.cintix.application.server.infrastructure.Cache> caches, String requestId) {
+        for (dk.cintix.application.server.infrastructure.Cache cache : caches.values()) {
+            Object value = cache.get(requestId);
+            if (value instanceof Response) {
+                return ((Response) value).copy();
+            }
+        }
+        return null;
+    }
+
+    private static void storeCached(
+            ConcurrentHashMap<String, dk.cintix.application.server.infrastructure.Cache> caches,
+            boolean staticCache, Cache[] cacheRules, Response response, String requestId) {
+        Response snapshot = response.copy();
+        if (staticCache) {
+            dk.cintix.application.server.infrastructure.Cache cache = cacheForSlot(caches, STATIC_CACHE_SLOT, -1L, 10000);
+            cache.put(requestId, snapshot, CacheType.STATIC);
+            return;
+        }
+        for (int index = 0; index < cacheRules.length; index++) {
+            Cache rule = cacheRules[index];
+            if (!isStatusDefinedInCache(rule.status(), response.getStatus())) {
+                continue;
+            }
+            long seconds = rule.timeToLive();
+            long ttlMs = seconds < 0 ? -1L
+                    : (seconds > Long.MAX_VALUE / 1000L ? Long.MAX_VALUE : seconds * 1000L);
+            dk.cintix.application.server.infrastructure.Cache cache =
+                    cacheForSlot(caches, "dynamic-" + index, ttlMs, rule.size());
+            cache.put(requestId, snapshot, CacheType.DYNAMIC);
+            return;
+        }
+    }
+
+    private static dk.cintix.application.server.infrastructure.Cache cacheForSlot(
+            ConcurrentHashMap<String, dk.cintix.application.server.infrastructure.Cache> caches,
+            String slot, long ttlMs, int maxItems) {
+        dk.cintix.application.server.infrastructure.Cache cache = caches.get(slot);
+        if (cache != null) {
+            return cache;
+        }
+        dk.cintix.application.server.infrastructure.Cache created =
+                new dk.cintix.application.server.infrastructure.Cache<String, byte[]>(ttlMs, maxItems);
+        dk.cintix.application.server.infrastructure.Cache existing = caches.putIfAbsent(slot, created);
+        return existing != null ? existing : created;
+    }
+
+    /**
+     * Chooses the body deserializer from the request's own Content-Type, then
+     * the endpoint's declared consume type, and finally the default generator.
+     */
+    private static ModelGenerator resolveGenerator(String accept, String requestContentType) {
+        ModelGenerator generator = Response.findModelGenerator(requestContentType);
+        if (generator == null) {
+            generator = Response.findModelGenerator(accept);
+        }
+        if (generator == null) {
+            generator = Response.getModelGenerator(null);
+        }
+        return generator;
+    }
+
+    private Object valueFromType(Parameter parameter, String value, ModelGenerator generator) throws Exception {
         Object valueFromType = ReflectionUtil.valueFromType(parameter, value);
         if (valueFromType != null) {
             return valueFromType;
         } else {
             return generator.toModel(value, parameter.getType());
         }
-    }
-
-    private CacheType getCacheStategy(Method method) {
-        if (method.isAnnotationPresent(Static.class)) {
-            return CacheType.STATIC;
-        }
-        if (method.isAnnotationPresent(Cache.class)) {
-            return CacheType.DYNAMIC;
-        }
-        return CacheType.NONE;
     }
 
     @Override

@@ -4,7 +4,6 @@ import dk.cintix.application.server.TestSupport;
 import dk.cintix.application.server.infrastructure.annotations.Action;
 import dk.cintix.application.server.infrastructure.annotations.GET;
 import dk.cintix.application.server.infrastructure.annotations.Inject;
-import dk.cintix.application.server.modules.http.server.endpoint.RequestContext;
 import dk.cintix.application.server.modules.http.server.endpoint.RestHttpRequest;
 import dk.cintix.application.server.modules.http.server.endpoint.RestHttpServer;
 import dk.cintix.application.server.modules.http.server.services.domain.models.Response;
@@ -365,28 +364,47 @@ public class RestHttpServerRequestInjectionConcurrencyTest {
     }
 
     public void injectedProxy_overridesEveryPublicRequestMethod() {
-        // Arrange
-        RestHttpRequest proxy = RequestContext.proxy();
-        Set<String> proxyMethods = new HashSet<>();
-        for (Method m : proxy.getClass().getDeclaredMethods()) {
-            if (!m.isSynthetic()) {
-                proxyMethods.add(signature(m));
-            }
-        }
+        RestHttpServer server = null;
+        Thread serverThread = null;
+        try {
+            // Arrange — capture the injected proxy from a real request
+            CaptureEndpoint.captured = null;
+            server = createServer(new CaptureEndpoint(), 1);
+            serverThread = startServer(server);
+            sendCaptureRequest(server.getPort(), "/capture", "alice");
+            RestHttpRequest proxy = CaptureEndpoint.captured;
+            TestSupport.assertTrue(proxy != null, "Expected endpoint to capture its injected request");
 
-        // Act / Assert — every public instance method on RestHttpRequest must be
-        // delegated, or the proxy would answer from its own empty state.
-        List<String> missing = new ArrayList<>();
-        for (Method m : RestHttpRequest.class.getDeclaredMethods()) {
-            if (Modifier.isPublic(m.getModifiers())
-                    && !Modifier.isStatic(m.getModifiers())
-                    && !m.isSynthetic()
-                    && !proxyMethods.contains(signature(m))) {
-                missing.add(signature(m));
+            Set<String> proxyMethods = new HashSet<>();
+            for (Method m : proxy.getClass().getDeclaredMethods()) {
+                if (!m.isSynthetic()) {
+                    proxyMethods.add(signature(m));
+                }
+            }
+
+            // Act / Assert — every public instance method on RestHttpRequest must be
+            // delegated, or the proxy would answer from its own empty state.
+            List<String> missing = new ArrayList<>();
+            for (Method m : RestHttpRequest.class.getDeclaredMethods()) {
+                if (Modifier.isPublic(m.getModifiers())
+                        && !Modifier.isStatic(m.getModifiers())
+                        && !m.isSynthetic()
+                        && !proxyMethods.contains(signature(m))) {
+                    missing.add(signature(m));
+                }
+            }
+            TestSupport.assertTrue(missing.isEmpty(),
+                    "Injected request proxy does not delegate: " + missing);
+        } catch (Exception e) {
+            throw new RuntimeException("injectedProxy_overridesEveryPublicRequestMethod failed", e);
+        } finally {
+            if (server != null) {
+                server.setRunning(false);
+            }
+            if (serverThread != null) {
+                try { serverThread.join(2000); } catch (InterruptedException e) {}
             }
         }
-        TestSupport.assertTrue(missing.isEmpty(),
-                "RequestContext proxy does not delegate: " + missing);
     }
 
     private static String signature(Method m) {

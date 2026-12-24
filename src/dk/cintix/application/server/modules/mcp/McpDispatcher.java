@@ -4,7 +4,6 @@ import com.google.gson.Gson;
 import com.google.gson.reflect.TypeToken;
 import dk.cintix.application.server.infrastructure.ReflectionUtil;
 import dk.cintix.application.server.infrastructure.annotations.McpParam;
-import dk.cintix.application.server.modules.http.server.endpoint.RequestContext;
 import dk.cintix.application.server.modules.http.server.endpoint.RestHttpRequest;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Parameter;
@@ -12,9 +11,13 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.logging.Logger;
 
 public class McpDispatcher {
 
+    private static final Logger logger = Logger.getLogger(McpDispatcher.class.getName());
+    private static final java.lang.reflect.Type MAP_TYPE =
+            new TypeToken<Map<String, Object>>() {}.getType();
     private final McpRegistry registry;
     private final Gson gson = new Gson();
     private static final String MCP_VERSION = "2024-11-05";
@@ -32,9 +35,14 @@ public class McpDispatcher {
      */
     @SuppressWarnings("unchecked")
     public Map<String, Object> handle(String body) {
+        return handle(body, null);
+    }
+
+    @SuppressWarnings("unchecked")
+    public Map<String, Object> handle(String body, RestHttpRequest request) {
         Map<String, Object> req;
         try {
-            req = gson.fromJson(body, new TypeToken<Map<String, Object>>(){}.getType());
+            req = gson.fromJson(body, MAP_TYPE);
         } catch (Exception e) {
             return error(-32700, "Parse error", null);
         }
@@ -43,18 +51,20 @@ public class McpDispatcher {
             return error(-32600, "Invalid Request", null);
         }
 
-        String method = (String) req.get("method");
-        Object id = req.get("id");
-
-        if (method == null) {
-            return error(-32600, "Invalid Request: missing method", id);
-        }
-
-        // A valid request without an id is a notification: JSON-RPC 2.0 forbids
-        // a response body, so the transport answers 202 and sends nothing.
+        // A request without an id is a notification: JSON-RPC 2.0 forbids a
+        // response body, so the transport answers 202 and sends nothing even if
+        // the notification itself is malformed.
         if (!req.containsKey("id")) {
             return null;
         }
+
+        Object rawMethod = req.get("method");
+        Object id = req.get("id");
+
+        if (!(rawMethod instanceof String)) {
+            return error(-32600, "Invalid Request: missing method", id);
+        }
+        String method = (String) rawMethod;
 
         try {
             Map<String, Object> result;
@@ -63,7 +73,7 @@ public class McpDispatcher {
             } else if ("tools/list".equals(method)) {
                 result = handleToolsList();
             } else if ("tools/call".equals(method)) {
-                result = handleToolsCall(req);
+                result = handleToolsCall(req, request);
             } else if ("resources/list".equals(method)) {
                 result = handleResourcesList();
             } else {
@@ -79,7 +89,9 @@ public class McpDispatcher {
             }
             return result;
         } catch (Exception e) {
-            return error(-32603, e.getMessage() != null ? e.getMessage() : "Internal error", id);
+            logger.log(java.util.logging.Level.SEVERE, "MCP method dispatch failed", e);
+
+            return error(-32603, "Internal error", id);
         }
     }
 
@@ -105,14 +117,27 @@ public class McpDispatcher {
     }
 
     @SuppressWarnings("unchecked")
-    private Map<String, Object> handleToolsCall(Map<String, Object> req) {
-        Map<String, Object> params = (Map<String, Object>) req.getOrDefault("params", new LinkedHashMap<>());
-        String toolName = (String) params.get("name");
-        Map<String, Object> args = (Map<String, Object>) params.getOrDefault("arguments", new LinkedHashMap<>());
-
-        if (toolName == null) {
+    private Map<String, Object> handleToolsCall(Map<String, Object> req, RestHttpRequest request) {
+        Object rawParams = req.get("params");
+        if (rawParams != null && !(rawParams instanceof Map)) {
+            return errorInResult(-32602, "Invalid params");
+        }
+        Map<String, Object> params = rawParams == null
+                ? new LinkedHashMap<String, Object>() : (Map<String, Object>) rawParams;
+        Object rawName = params.get("name");
+        if (rawName == null) {
             return errorInResult(-32602, "Missing tool name");
         }
+        if (!(rawName instanceof String)) {
+            return errorInResult(-32602, "Invalid tool name");
+        }
+        String toolName = (String) rawName;
+        Object rawArgs = params.get("arguments");
+        if (rawArgs != null && !(rawArgs instanceof Map)) {
+            return errorInResult(-32602, "Invalid arguments");
+        }
+        Map<String, Object> args = rawArgs == null
+                ? new LinkedHashMap<String, Object>() : (Map<String, Object>) rawArgs;
 
         McpRegistry.ToolEntry tool = registry.getTool(toolName);
         if (tool == null) {
@@ -120,7 +145,7 @@ public class McpDispatcher {
         }
 
         try {
-            Object output = invokeTool(tool, args);
+            Object output = invokeTool(tool, args, request);
             String outputJson = gson.toJson(output != null ? output : buildMap("success", true));
 
             Map<String, Object> content = new LinkedHashMap<>();
@@ -133,6 +158,7 @@ public class McpDispatcher {
             result.put("result", buildMap("content", contentList));
             return result;
         } catch (Exception e) {
+            logger.log(java.util.logging.Level.WARNING, "MCP tool invocation failed: " + toolName, e);
             return errorInResult(-32000, e.getMessage() != null ? e.getMessage() : "Tool error");
         }
     }
@@ -143,7 +169,8 @@ public class McpDispatcher {
         return result;
     }
 
-    private Object invokeTool(McpRegistry.ToolEntry tool, Map<String, Object> args) throws Exception {
+    private Object invokeTool(McpRegistry.ToolEntry tool, Map<String, Object> args,
+            RestHttpRequest request) throws Exception {
         java.lang.reflect.Method method = tool.method;
         Object handler = tool.handler;
         Parameter[] methodParams = method.getParameters();
@@ -156,12 +183,11 @@ public class McpDispatcher {
         for (int i = 0; i < methodParams.length; i++) {
             Parameter param = methodParams[i];
             if (RestHttpRequest.class.equals(param.getType())) {
-                RestHttpRequest current = RequestContext.currentRequest();
-                if (current == null) {
+                if (request == null) {
                     throw new IllegalStateException(
                             "RestHttpRequest parameter is only available during an HTTP request");
                 }
-                arguments[i] = current;
+                arguments[i] = request;
                 continue;
             }
             // The schema advertises @McpParam(name = ...), so binding must use
@@ -209,6 +235,10 @@ public class McpDispatcher {
      */
     private static Object convertArgument(Parameter param, Object rawValue) throws Exception {
         if (rawValue == null) {
+            if (param.getType().isPrimitive()) {
+                throw new IllegalArgumentException(
+                        "Missing required argument: " + parameterName(param));
+            }
             return null;
         }
 
@@ -260,14 +290,24 @@ public class McpDispatcher {
 
     private static long toLong(Object rawValue) {
         if (rawValue instanceof Number) {
-            return ((Number) rawValue).longValue();
+            Number number = (Number) rawValue;
+            double value = number.doubleValue();
+            if (Double.isNaN(value) || Double.isInfinite(value) || value != Math.floor(value)) {
+                throw new IllegalArgumentException("Expected an integral number, got: " + rawValue);
+            }
+            return number.longValue();
         }
         String text = String.valueOf(rawValue).trim();
         try {
             return Long.parseLong(text);
         } catch (NumberFormatException e) {
-            // Tolerate "3.0" from clients that send an integral value as a float.
-            return (long) Double.parseDouble(text);
+            // Tolerate "3.0" from clients that send an integral value as a float,
+            // but reject genuine fractions.
+            double value = Double.parseDouble(text);
+            if (Double.isNaN(value) || Double.isInfinite(value) || value != Math.floor(value)) {
+                throw new IllegalArgumentException("Expected an integral number, got: " + text);
+            }
+            return (long) value;
         }
     }
 

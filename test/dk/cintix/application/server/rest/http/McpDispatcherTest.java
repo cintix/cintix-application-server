@@ -5,7 +5,6 @@ import dk.cintix.application.server.infrastructure.annotations.Action;
 import dk.cintix.application.server.infrastructure.annotations.GET;
 import dk.cintix.application.server.infrastructure.annotations.McpParam;
 import dk.cintix.application.server.infrastructure.annotations.McpTool;
-import dk.cintix.application.server.modules.http.server.endpoint.RequestContext;
 import dk.cintix.application.server.modules.http.server.endpoint.RestHttpRequest;
 import dk.cintix.application.server.modules.http.server.endpoint.RestHttpServer;
 import dk.cintix.application.server.modules.http.server.services.domain.models.Response;
@@ -31,12 +30,18 @@ public class McpDispatcherTest {
         missingToolNameReturnsError();
         invokeToolWithNoParams();
         numericArgumentsBindToAllPrimitiveTypes();
+        fractionalIntegerArgumentsAreRejected();
+        missingPrimitiveArgumentIsReported();
         mcpParamCustomNameBinds();
         unknownToolErrorCarriesMessage();
         toolFailureCarriesCauseMessage();
         notificationReturnsNull();
+        malformedNotificationReturnsNull();
         requestParameterIsExcludedFromToolSchema();
-        requestParameterBindsCurrentThreadRequest();
+        requestParameterReceivesProvidedRequest();
+        nonStringMethodReturnsInvalidRequest();
+        wrongParamTypesReturnToolErrors();
+        inheritedToolIsDiscovered();
     }
 
     // --- Happy paths ---
@@ -273,6 +278,40 @@ public class McpDispatcherTest {
                 "Arguments were not coerced to the declared types: " + response);
     }
 
+    public void fractionalIntegerArgumentsAreRejected() {
+        // Arrange
+        McpRegistry registry = new McpRegistry();
+        registry.register(new NumericToolHandler());
+        McpDispatcher dispatcher = new McpDispatcher(registry);
+
+        // Act — 3.5 must not silently become 3
+        Map<String, Object> response = dispatcher.handle(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"measure\","
+            + "\"arguments\":{\"count\":3.5,\"total\":42,\"ratio\":1.5,\"enabled\":true}}}"
+        );
+
+        // Assert
+        TestSupport.assertTrue(firstContentText(response).contains("Expected an integral number"),
+                "Fractional integer argument must be rejected: " + response);
+    }
+
+    public void missingPrimitiveArgumentIsReported() {
+        // Arrange
+        McpRegistry registry = new McpRegistry();
+        registry.register(new NumericToolHandler());
+        McpDispatcher dispatcher = new McpDispatcher(registry);
+
+        // Act — count is required and primitive
+        Map<String, Object> response = dispatcher.handle(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"measure\","
+            + "\"arguments\":{\"total\":42,\"ratio\":1.5,\"enabled\":true}}}"
+        );
+
+        // Assert
+        TestSupport.assertTrue(firstContentText(response).contains("Missing required argument: count"),
+                "Missing primitive argument must produce a clear error: " + response);
+    }
+
     public void mcpParamCustomNameBinds() {
         // Arrange — the schema advertises "user_name", not the Java name
         McpRegistry registry = new McpRegistry();
@@ -338,6 +377,25 @@ public class McpDispatcherTest {
         TestSupport.assertNull(response, "A notification must not produce a response");
     }
 
+    public void malformedNotificationReturnsNull() {
+        // Arrange — a notification (no id) that is not even a valid request
+        McpRegistry registry = new McpRegistry();
+        McpDispatcher dispatcher = new McpDispatcher(registry);
+
+        // Act
+        Map<String, Object> response = dispatcher.handle(
+            "{\"jsonrpc\":\"2.0\",\"method\":123}"
+        );
+        Map<String, Object> missingMethod = dispatcher.handle(
+            "{\"jsonrpc\":\"2.0\",\"params\":{}}"
+        );
+
+        // Assert — JSON-RPC forbids any response body for notifications
+        TestSupport.assertNull(response, "A notification must not produce a response");
+        TestSupport.assertNull(missingMethod,
+                "Even a malformed notification without an id must not produce a response body");
+    }
+
     public void requestParameterIsExcludedFromToolSchema() {
         // Arrange
         McpRegistry registry = new McpRegistry();
@@ -357,8 +415,8 @@ public class McpDispatcherTest {
                 "RestHttpRequest must not be advertised as a tool argument: " + properties);
     }
 
-    public void requestParameterBindsCurrentThreadRequest() {
-        // Arrange — emulate the HTTP layer binding the request on this thread
+    public void requestParameterReceivesProvidedRequest() {
+        // Arrange — the transport passes the current request into the dispatcher
         McpRegistry registry = new McpRegistry();
         registry.register(new RequestAwareToolHandler());
         McpDispatcher dispatcher = new McpDispatcher(registry);
@@ -369,18 +427,74 @@ public class McpDispatcherTest {
                 null, "POST", "/api/mcp", "");
 
         // Act
-        RestHttpRequest previous = RequestContext.bind(request);
-        Map<String, Object> response;
-        try {
-            response = dispatcher.handle(
-                "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"whoami\",\"arguments\":{\"prefix\":\"hi-\"}}}");
-        } finally {
-            RequestContext.restore(previous);
-        }
+        Map<String, Object> response = dispatcher.handle(
+                "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"whoami\",\"arguments\":{\"prefix\":\"hi-\"}}}",
+                request);
 
         // Assert
         TestSupport.assertTrue(firstContentText(response).contains("hi-alice"),
-                "tool should receive the request bound to the current thread: " + response);
+                "tool should receive the request provided by the transport: " + response);
+    }
+
+    public void nonStringMethodReturnsInvalidRequest() {
+        // Arrange
+        McpRegistry registry = new McpRegistry();
+        McpDispatcher dispatcher = new McpDispatcher(registry);
+
+        // Act
+        Map<String, Object> response = dispatcher.handle(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":123}"
+        );
+
+        // Assert — malformed method must not throw ClassCastException
+        @SuppressWarnings("unchecked")
+        Map<String, Object> error = (Map<String, Object>) response.get("error");
+        TestSupport.assertTrue(error != null, "Expected an error object");
+        TestSupport.assertEquals(-32600, error.get("code"), "Non-string method should be -32600 Invalid Request");
+    }
+
+    public void wrongParamTypesReturnToolErrors() {
+        // Arrange
+        McpRegistry registry = new McpRegistry();
+        registry.register(new TestToolHandler());
+        McpDispatcher dispatcher = new McpDispatcher(registry);
+
+        // Act — params is not an object
+        Map<String, Object> badParams = dispatcher.handle(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":\"nope\"}"
+        );
+        // Act — tool name is not a string
+        Map<String, Object> badName = dispatcher.handle(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":42}}"
+        );
+        // Act — arguments is not an object
+        Map<String, Object> badArgs = dispatcher.handle(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"greet\",\"arguments\":\"nope\"}}"
+        );
+
+        // Assert
+        TestSupport.assertTrue(firstContentText(badParams).contains("Invalid params"),
+                "Expected Invalid params message: " + badParams);
+        TestSupport.assertTrue(firstContentText(badName).contains("Invalid tool name"),
+                "Expected Invalid tool name message: " + badName);
+        TestSupport.assertTrue(firstContentText(badArgs).contains("Invalid arguments"),
+                "Expected Invalid arguments message: " + badArgs);
+    }
+
+    public void inheritedToolIsDiscovered() {
+        // Arrange — the @McpTool method is declared on the superclass
+        McpRegistry registry = new McpRegistry();
+        registry.register(new ChildToolHandler());
+        McpDispatcher dispatcher = new McpDispatcher(registry);
+
+        // Act
+        Map<String, Object> response = dispatcher.handle(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"inherited\"}}"
+        );
+
+        // Assert
+        TestSupport.assertTrue(firstContentText(response).contains("base-tool"),
+                "Inherited @McpTool should be callable: " + response);
     }
 
     @SuppressWarnings("unchecked")
@@ -425,6 +539,17 @@ public class McpDispatcherTest {
         public String whoami(RestHttpRequest request, @McpParam(name = "prefix") String prefix) {
             return prefix + request.getHeader("X-Client");
         }
+    }
+
+    public static class BaseToolHandler {
+
+        @McpTool(name = "inherited", description = "Declared in base class")
+        public String inherited() {
+            return "base-tool";
+        }
+    }
+
+    public static class ChildToolHandler extends BaseToolHandler {
     }
 
     public static class NumericToolHandler {

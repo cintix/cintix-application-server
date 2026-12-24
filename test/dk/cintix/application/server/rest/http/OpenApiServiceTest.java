@@ -296,6 +296,8 @@ public class OpenApiServiceTest {
         @SuppressWarnings("unchecked")
         Map<String, Object> body = (Map<String, Object>) postOp.get("requestBody");
         TestSupport.assertTrue(body != null, "POST should have requestBody");
+        TestSupport.assertEquals(Boolean.TRUE, body.get("required"),
+                "requestBody with parameters must be required");
 
         @SuppressWarnings("unchecked")
         Map<String, Object> content = (Map<String, Object>) body.get("content");
@@ -409,7 +411,7 @@ public class OpenApiServiceTest {
         @SuppressWarnings("unchecked")
         Map<String, Object> paths = (Map<String, Object>) spec.get("paths");
         @SuppressWarnings("unchecked")
-        Map<String, Object> dashPath = (Map<String, Object>) paths.get("/dashboard");
+        Map<String, Object> dashPath = (Map<String, Object>) paths.get("/api/dashboard");
         @SuppressWarnings("unchecked")
         Map<String, Object> getOp = (Map<String, Object>) dashPath.get("get");
         @SuppressWarnings("unchecked")
@@ -475,26 +477,26 @@ public class OpenApiServiceTest {
     @ApiTag(name = "Items", description = "Item management")
     public static class TestEndpoint {
         @GET
-        @Action(path = "/api/items")
+        @Action(path = "/items")
         @ApiDoc(summary = "list all items", tag = "CustomTag")
         public Response listItems() {
             return new Response().OK();
         }
 
         @POST
-        @Action(path = "/api/items")
+        @Action(path = "/items")
         public Response createItem(String body) {
             return new Response().OK();
         }
 
         @GET
-        @Action(path = "/api/items/{id}")
+        @Action(path = "/items/{id}")
         public Response getItem(String id) {
             return new Response().OK();
         }
 
         @PUT
-        @Action(path = "/api/items/{id}")
+        @Action(path = "/items/{id}")
         @ApiDoc(summary = "update item", deprecated = true, description = "Full update of an item")
         public Response updateItem(String id, String body) {
             return new Response().OK();
@@ -504,7 +506,7 @@ public class OpenApiServiceTest {
     @ApiTag(name = "DataLayer")
     public static class TaggedEndpoint {
         @GET
-        @Action(path = "/api/data")
+        @Action(path = "/data")
         public Response getData() {
             return new Response().OK();
         }
@@ -512,11 +514,11 @@ public class OpenApiServiceTest {
 
     public static class RegexVerifyEndpoint {
         @GET
-        @Action(path = "/api/regex-test")
+        @Action(path = "/regex-test")
         public Response list() { return new Response().OK(); }
 
         @GET
-        @Action(path = "/api/regex-test/{id}")
+        @Action(path = "/regex-test/{id}")
         public Response get(String id) { return new Response().OK(); }
     }
 
@@ -556,7 +558,7 @@ public class OpenApiServiceTest {
 
     public static class RequestParamEndpoint {
         @POST
-        @Action(path = "/api/requestparam/{id}")
+        @Action(path = "/requestparam/{id}")
         public Response update(String id, RestHttpRequest request, String body) {
             return new Response().OK();
         }
@@ -564,14 +566,14 @@ public class OpenApiServiceTest {
 
     public static class ParamEndpoint {
         @GET
-        @Action(path = "/api/params/{id}")
+        @Action(path = "/params/{id}")
         public Response getById(
                 @ApiParam(name = "id", description = "The item ID", type = "integer") String id) {
             return new Response().OK();
         }
 
         @POST
-        @Action(path = "/api/params")
+        @Action(path = "/params")
         public Response create(
                 @ApiParam(description = "Item name") String name,
                 @ApiParam(description = "Item type") String type) {
@@ -579,7 +581,7 @@ public class OpenApiServiceTest {
         }
 
         @POST
-        @Action(path = "/api/multi")
+        @Action(path = "/multi")
         public Response createMulti(
                 @ApiParam(description = "Item name") String name,
                 @ApiParam(description = "Priority level") String priority) {
@@ -589,14 +591,14 @@ public class OpenApiServiceTest {
 
     public static class ExampleEndpoint {
         @POST
-        @Action(path = "/api/example")
+        @Action(path = "/example")
         @ApiDoc(example = "{\"field\":\"custom-value\"}")
         public Response create(String field) {
             return new Response().OK();
         }
 
         @POST
-        @Action(path = "/api/login")
+        @Action(path = "/login")
         @ApiDoc(contentType = "application/x-www-form-urlencoded")
         public Response login(String username, String password) {
             return new Response().OK();
@@ -623,19 +625,19 @@ public class OpenApiServiceTest {
 
     public static class CrudEndpoint {
         @GET
-        @Action(path = "/api/crud")
+        @Action(path = "/crud")
         public Response list() { return new Response().OK(); }
 
         @POST
-        @Action(path = "/api/crud")
+        @Action(path = "/crud")
         public Response create(String body) { return new Response().OK(); }
 
         @PUT
-        @Action(path = "/api/crud")
+        @Action(path = "/crud")
         public Response update(String body) { return new Response().OK(); }
 
         @DELETE
-        @Action(path = "/api/crud")
+        @Action(path = "/crud")
         public Response delete() { return new Response().OK(); }
     }
 }

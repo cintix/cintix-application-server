@@ -19,6 +19,7 @@ public class RequestAccumulatorTest {
         declaredBodySplitAcrossReads_completesOnLastSegment();
         declaredBodyShorterThanDeclared_isIncomplete();
         bodyLongerThanDeclared_isComplete();
+        bodyLongerThanDeclared_toByteArrayStopsAtDeclaredLength();
         headersSplitAcrossReads_isIncompleteUntilTerminated();
         bareLineFeedTerminator_isAccepted();
         chunkedBody_isIncompleteUntilTerminatingChunk();
@@ -96,6 +97,20 @@ public class RequestAccumulatorTest {
 
         // Act / Assert — never block a request that has already over-delivered
         TestSupport.assertTrue(accumulator.isComplete(), "Over-delivered body must not stall");
+    }
+
+    public void bodyLongerThanDeclared_toByteArrayStopsAtDeclaredLength() {
+        // Arrange — extra bytes belong to a pipelined follow-up, not this request
+        RequestAccumulator accumulator = new RequestAccumulator();
+        String headers = "POST /submit HTTP/1.1\r\nContent-Length: 3\r\n\r\n";
+        append(accumulator, headers + "abcdef");
+
+        // Act
+        String request = new String(accumulator.toByteArray(), StandardCharsets.UTF_8);
+
+        // Assert
+        TestSupport.assertEquals(headers + "abc", request,
+                "toByteArray must stop at the declared Content-Length");
     }
 
     public void headersSplitAcrossReads_isIncompleteUntilTerminated() {

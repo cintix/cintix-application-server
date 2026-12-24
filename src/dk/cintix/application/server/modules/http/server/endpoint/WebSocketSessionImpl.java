@@ -16,17 +16,34 @@ import java.util.Deque;
  */
 public class WebSocketSessionImpl implements WebSocketSession.SocketChannelWriter {
 
+    /**
+     * Notified after a frame is queued. Production passes a signal that hands
+     * write registration to the selector thread; frames may be enqueued from
+     * arbitrary threads (broadcasts), and {@code SelectionKey.interestOps} must
+     * only be mutated on the selector thread.
+     */
+    public interface WriteSignal {
+        void onWriteQueued(WebSocketSessionImpl session);
+    }
+
     private final SocketChannel channel;
     private final SelectionKey key;
     private final WebSocketSession session;
+    private final WriteSignal writeSignal;
     private final Deque<byte[]> outgoingFrames = new ArrayDeque<>();
     private ByteBuffer currentFrame;
     private volatile boolean closeFrameSent;
 
     public WebSocketSessionImpl(SocketChannel channel, SelectionKey key, WebSocketSession session) {
+        this(channel, key, session, null);
+    }
+
+    public WebSocketSessionImpl(SocketChannel channel, SelectionKey key, WebSocketSession session,
+            WriteSignal writeSignal) {
         this.channel = channel;
         this.key = key;
         this.session = session;
+        this.writeSignal = writeSignal;
         this.session.setWriter(this);
     }
 
@@ -63,22 +80,46 @@ public class WebSocketSessionImpl implements WebSocketSession.SocketChannelWrite
         enqueue(WebSocketFrame.encodePing());
     }
 
+    public void enqueuePong(byte[] payload) {
+        enqueue(WebSocketFrame.encodePong(payload));
+    }
+
+    public boolean isFlushed() {
+        synchronized (outgoingFrames) {
+            return currentFrame == null && outgoingFrames.isEmpty();
+        }
+    }
+
     @Override
     public void enqueueClose(int statusCode, String reason) {
         enqueue(WebSocketFrame.encodeClose(statusCode, reason));
         closeFrameSent = true;
     }
 
+    /** Queues raw bytes (the HTTP upgrade handshake) ahead of any frames. */
+    public void enqueueRaw(byte[] bytes) {
+        enqueue(bytes);
+    }
+
     private void enqueue(byte[] frame) {
         synchronized (outgoingFrames) {
             outgoingFrames.addLast(frame);
-            try {
-                key.interestOps(SelectionKey.OP_READ | SelectionKey.OP_WRITE);
-            } catch (CancelledKeyException e) {
-                // Session is already closed; the frame has nowhere to go
-            }
         }
-        key.selector().wakeup();
+        if (writeSignal != null) {
+            writeSignal.onWriteQueued(this);
+        }
+    }
+
+    /**
+     * Registers write interest for the queued frames. Must run on the selector
+     * thread (or in tests that use this class directly).
+     */
+    public void enableWriteInterest() {
+        try {
+            key.interestOps(SelectionKey.OP_READ | SelectionKey.OP_WRITE);
+        } catch (CancelledKeyException e) {
+            // Session is already closed; the frame has nowhere to go
+        }
     }
 
     public int writePending() throws IOException {

@@ -34,6 +34,9 @@ public class Executor {
                 result.put(sel.getName(), projectSubSelection(value, sel.getSubSelections()));
             } catch (InvocationTargetException e) {
                 Throwable cause = e.getCause() != null ? e.getCause() : e;
+                if (cause instanceof GraphQLException) {
+                    throw (GraphQLException) cause;
+                }
                 logger.log(Level.SEVERE, "GraphQL method execution failed for " + sel.getName(), cause);
                 throw new RuntimeException(cause);
             } catch (IllegalAccessException e) {
@@ -231,7 +234,11 @@ public class Executor {
         Class<?> current = type;
         while (current != null && current != Object.class) {
             try {
-                return current.getDeclaredField(name);
+                Field field = current.getDeclaredField(name);
+                int modifiers = field.getModifiers();
+                if (Modifier.isPublic(modifiers) && !Modifier.isStatic(modifiers) && !field.isSynthetic()) {
+                    return field;
+                }
             } catch (NoSuchFieldException ignored) {
                 // Continue searching superclasses.
             }

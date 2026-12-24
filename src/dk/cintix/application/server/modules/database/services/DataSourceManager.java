@@ -1,7 +1,7 @@
 package dk.cintix.application.server.modules.database.services;
 
-import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 import javax.naming.Context;
@@ -16,39 +16,41 @@ public class DataSourceManager {
 
     private static final Logger logger = Logger.getLogger(DataSourceManager.class.getName());
 
-    private static Map<String, DataSource> dataSources;
+    private static final Map<String, DataSource> dataSources = new ConcurrentHashMap<>();
+    private static final Object LOOKUP_LOCK = new Object();
     private static final String CONTEXT_LOOKUP = "java:comp/env/";
 
     public static DataSource getInstance(String name) {
-        if (dataSources == null) {
-            dataSources = new HashMap<>();
+        DataSource existing = dataSources.get(name);
+        if (existing != null) {
+            return existing;
         }
-
-        if (dataSources.containsKey(name)) {
-            return dataSources.get(name);
-        } else {
+        synchronized (LOOKUP_LOCK) {
+            existing = dataSources.get(name);
+            if (existing != null) {
+                return existing;
+            }
             try {
                 Context ctx = new InitialContext();
-                dataSources.put(name, (DataSource) ctx.lookup(CONTEXT_LOOKUP + name));
+                DataSource lookedUp = (DataSource) ctx.lookup(CONTEXT_LOOKUP + name);
+                if (lookedUp != null) {
+                    dataSources.put(name, lookedUp);
+                }
+                return lookedUp;
             } catch (Exception ex) {
                 if (logger.isLoggable(Level.SEVERE)) {
                     logger.severe(ex.toString());
                 }
+                return null;
             }
         }
-        return dataSources.get(name);
     }
 
     public static void addDataSource(String name, DataSource ds) {
-        if (dataSources == null) {
-            dataSources = new HashMap<>();
-        }
         dataSources.put(name, ds);
     }
 
     public static void removeDataSource(String name) {
-        if (dataSources != null && dataSources.containsKey(name)) {
-            dataSources.remove(name);
-        }
+        dataSources.remove(name);
     }
 }
