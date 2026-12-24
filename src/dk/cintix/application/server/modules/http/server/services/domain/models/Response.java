@@ -325,7 +325,7 @@ public class Response {
         response += "Date: " + DATE_FORMAT.get().format(new Date()) + "\r\n";
 
         if (!hasHeader("Server")) {
-            response += "Server: Cintix-Application-Server(CAS)/3.7\r\n";
+            response += "Server: Cintix-Application-Server(CAS)/3.7.1\r\n";
         }
 
         for (String key : header.keySet()) {
